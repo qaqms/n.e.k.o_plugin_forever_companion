@@ -1,6 +1,31 @@
 # 永远的陪伴 (Forever Companion)
 
-当前版本：**1.4.8**。三批累计修复与升级说明见 [更新说明](tools/RELEASE_NOTES_1.4.8.md)。
+> 基于连续状态模拟的桌宠陪伴核心：自主情绪、身体节律、长期记忆与相处可视化。
+> 插件只递状态、摆工具，如何回应完全由她自己决定。
+
+[![版本](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmarket.project-neko.cn%2Fapi%2Fv1%2Fplugins%2F53&query=%24.latest_version.version&label=%E7%89%88%E6%9C%AC&prefix=v&color=8a6fdf)](https://github.com/qaqms/n.e.k.o_plugin_forever_companion/releases/latest)
+[![下载量](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmarket.project-neko.cn%2Fapi%2Fv1%2Fplugins%2F53&query=%24.download_count&label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=2ea44f)](https://market.project-neko.cn/#/plugin/53)
+[![点赞](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmarket.project-neko.cn%2Fapi%2Fv1%2Fplugins%2F53&query=%24.likes&label=%E7%82%B9%E8%B5%9E&color=e05d8a)](https://market.project-neko.cn/#/plugin/53)
+[![分区](https://img.shields.io/badge/%E5%88%86%E5%8C%BA-%E5%8A%9F%E8%83%BD%E5%8C%BA-4c8bf5)](https://market.project-neko.cn/#/plugin/53)
+[![依赖](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E7%BA%AF%E6%A0%87%E5%87%86%E5%BA%93-lightgrey)](#设计原则)
+
+**[→ 在 N.E.K.O. 插件市场安装](https://market.project-neko.cn/#/plugin/53)** · [更新日志](CHANGELOG.md) · [1.4.8 更新说明](tools/RELEASE_NOTES_1.4.8.md)
+
+<!-- market-stats:start -->
+### 市场成绩
+
+| 榜单 | 全站（156 款插件） | 功能区（31 款插件） |
+|------|:------------------:|:-------------------:|
+| 下载量 | **第 4 名** | **第 1 名** |
+| 点赞数 | **第 2 名** | **第 1 名** |
+
+排名统计于 2026-12-01，由 GitHub Actions 每日从插件市场公开接口自动刷新；顶部徽章为实时数据。
+标签：情感 · 增强 · 互动 · 统计 · 数据。
+<!-- market-stats:end -->
+
+**目录**：[功能](#功能) · [快速开始](#快速开始) · [设计原则](#设计原则) · [隐私与数据边界](#隐私与数据边界) · [平台机制与已知限制](#平台机制与已知限制读完再用) · [开发](#开发)
+
+---
 
 让猫娘不再只是"有问必答"——插件赋予她更真实的情绪，更完整的生命状态。
 
