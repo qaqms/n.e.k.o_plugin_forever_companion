@@ -76,7 +76,44 @@ function calendarMonth(year, month) {
   return { year, month, label: `${year} / ${String(month).padStart(2, "0")}`, cells }
 }
 
-export function makeFixture(messages, { locale = "zh-CN", wallpaper = "none", empty = false, wizard = false, intros = {}, video = null, heat = "", diaryCase = "", moodCase = "", rpcDelay = 0, legacyGallery = false } = {}) {
+// 「状态」页演示数据（1.6.1）：bondCase = pure2（默认）/ normal / love3 / off
+const BOND_LADDER = [
+  ["chat", 0, "both", "聊天"], ["joke", 0, "both", "开玩笑"], ["listen", 0, "both", "听你倾诉"],
+  ["headpat", 1, "both", "摸头"], ["highfive", 1, "both", "击掌"], ["sit_together", 1, "both", "并肩坐"], ["coax", 1, "both", "撒娇的小要求"],
+  ["nuzzle", 1, "pure", "蹭蹭你"], ["pester_play", 1, "pure", "缠着要你陪玩"], ["blush_praise", 1, "love", "被夸会脸红"], ["care_who", 1, "love", "偷偷在意你在和谁聊天"],
+  ["hug", 2, "both", "拥抱"], ["lean_shoulder", 2, "both", "靠肩"], ["hold_hands", 2, "both", "牵手散步"], ["feed", 2, "both", "互相喂食"], ["nickname", 2, "both", "专属昵称"],
+  ["hug_arm", 2, "pure", "抱着你的手臂"], ["nap_together", 2, "pure", "靠在一起打盹"], ["best_buddy", 2, "pure", "把你当最好的伙伴"],
+  ["date", 2, "love", "约会"], ["jealous", 2, "love", "会吃醋"], ["miss_you", 2, "love", "主动说想你"], ["interlace", 2, "love", "十指相扣"],
+  ["cuddle", 3, "both", "依偎"], ["long_hug", 3, "both", "长时间拥抱"], ["forehead_kiss", 3, "both", "亲额头"],
+  ["cheek_kiss", 3, "pure", "像打招呼一样亲你的脸颊"], ["love_you_innocent", 3, "pure", "说「最喜欢你了」"],
+  ["lover_names", 3, "love", "恋人间的称呼"], ["light_kiss", 3, "love", "轻吻"], ["confess", 3, "love", "承认心意"], ["ask_hug", 3, "love", "主动撒娇要抱"],
+]
+function makeBondView(bondCase = "") {
+  const cases = {
+    normal: { tier: 0, side: "", progress: 0.35, heart_hint: "neutral", firsts: { chat: "2026-11-02", joke: "2026-11-02" } },
+    love3: { tier: 3, side: "love", progress: 1, heart_hint: "deep_love", locked: true, route: "love", firsts: { chat: "2026-09-02", headpat: "2026-09-19", blush_praise: "2026-09-27", hug: "2026-10-06", date: "2026-10-10", interlace: "2026-10-21", cuddle: "2026-11-04", light_kiss: "2026-11-20" } },
+    pure2: { tier: 2, side: "pure", progress: 0.6, heart_hint: "pure", firsts: { chat: "2026-11-02", joke: "2026-11-02", listen: "2026-11-05", headpat: "2026-11-19", sit_together: "2026-11-21", coax: "2026-11-24", nuzzle: "2026-11-26", hug: "2026-12-06", hold_hands: "2026-12-09", nap_together: "2026-12-10" } },
+  }
+  if (bondCase === "off") return { enabled: false, source: "config_off" }
+  const c = cases[bondCase] || cases.pure2
+  return {
+    enabled: true, source: "", tier: c.tier, side: c.side, locked: !!c.locked, route: c.route || "natural", progress: c.progress,
+    heart_hint: c.heart_hint, relation: "",
+    ladder: BOND_LADDER.map(([id, tier, side, label]) => ({ id, tier, side, label, first: c.firsts[id] || "" })),
+    events: [
+      { kind: "first", ts: "2026-12-10T21:40:00+08:00", item: "nap_together" },
+      { kind: "up", ts: "2026-12-06T20:12:00+08:00", tier: c.tier, side: c.side },
+      { kind: "halfway", ts: "2026-12-01T22:05:00+08:00", tier: Math.max(0, c.tier - 1), side: c.side },
+    ],
+    reasons: [
+      { ts: "2026-12-10T21:39:00+08:00", closeness: 6, romance: "friend", text: "陪她聊到很晚，一直很耐心" },
+      { ts: "2026-12-04T19:20:00+08:00", closeness: -3, romance: "neutral", text: "回复有点敷衍" },
+    ],
+    analyses: 12, limit: 50, interval: 7, next_ts: 0, status: "",
+  }
+}
+
+export function makeFixture(messages, { locale = "zh-CN", wallpaper = "none", empty = false, wizard = false, intros = {}, video = null, heat = "", diaryCase = "", moodCase = "", bondCase = "", rpcDelay = 0, legacyGallery = false } = {}) {
   const appearance = { bg_id: wallpaper === "none" ? "" : wallpaper === "video" ? "qa-video" : "qa-wallpaper", fill: "cover", position: "center", blur: 0, dim: 0.4, brightness: 100, saturate: 100, contrast: 100, glass: 0, card_alpha: 0, text_weight: 100, motion: true }
   const palettes = {
     olive: [[191, 185, 125], [125, 167, 191]],
@@ -206,6 +243,7 @@ export function makeFixture(messages, { locale = "zh-CN", wallpaper = "none", em
     onboarding: { wizard_pending: wizard, guide: { wizard: "done", version: "qa" }, readiness: { items: [], must_ok: true, all_ok: true, pending: 0 } },
     capabilities: { master_enabled: !empty, hide_disabled_tools: false, capabilities },
     birthday: { date: "2000-10-02", set: true, keep_diary: true },
+    bond: makeBondView(bondCase),
   }
   if (moodCase) {
     const started = Date.parse("2026-10-13T15:00:00Z") / 1000
