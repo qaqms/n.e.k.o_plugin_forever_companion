@@ -28,7 +28,6 @@
 """
 
 import asyncio
-import re
 
 
 def run(coro):
