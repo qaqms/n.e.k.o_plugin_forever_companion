@@ -1,28 +1,13 @@
-"""永远的陪伴 —— 语气感知（emotion_sense）服务：回复完成后的互动情绪分析。
+"""【已停用 · 独立模块】语气感知（emotion_sense）：回复完成后的互动情绪分析。
 
-A5 服务化：第 1 批迁入无 HTTP 的纯判定方法（配置读取 / 开关 / 生效阈值），
-第 2 批迁入 HTTP 分析通道（CSRF token / 宿主情感槽分析 / core_config 加载 /
-槽位直连），第 3 批迁入主链路（recent.json 水位 diff / 门控主入口 /
-筛选与校正判定及提醒推送），均从主类 __init__.py 纯移动而来，逻辑一字不改；
-主类保留同名薄委托，既有调用路径（含 tests 对私有方法的深耦合）全部不变。
+1.5.0 起随情绪系统一起停用：本模块**不被任何运行代码导入**。
+它分析她的回复与用户消息的语气，喂进连续心情、按筛选/校正两种模式递提醒，
+离开情绪系统就没有用途，所以和 ``mood/actions.py`` 一起搁置。
+共用的"读取最近一轮对话"与宿主 core_config 读取留在
+``services/recent_turns.py``（碎片与日记仍在用）。接回步骤见 ``mood/__init__.py``。
 
-三条硬约束（违反则测试红）：
-1. 实例级 monkeypatch 兼容：测试会 p._proactive_http = ... 整体替换主类
-   方法，主类能力一律经"调用时现取"的延迟解析回调注入，禁止构造期捕获
-   BoundMethod 快照；
-2. 配置整体替换兼容：测试会 p._emotion_sense_cfg = dict(...) 整体替换，
-   主类 _refresh_config 同样整体替换——配置必须经 cfg_getter() 每次现读，
-   禁止保存配置 dict 引用（服务构造时主类配置还是 {}）；
-3. time/random 猴补丁兼容（同 state.py 头部约束）：测试用
-   monkeypatch.setattr(forever_companion.time, "time", ...) 直接改 stdlib 模块
-   对象的属性，因此本模块必须 ``import time`` 后调 ``time.time()``——运行时
-   沿模块对象取属性，补丁对所有 import 它的模块同生效；不得
-   ``from time import time``（定义期绑定函数对象本身，补丁失效）。
-   random 同理。
-
-TideConfigError 说明：_effective_tone_threshold 对阶段解析失败的兜底是
-宽 ``except Exception``（配置异常时不加偏置），无需引用 TideConfigError，
-故本模块不依赖 cycle.py，无循环导入风险。
+原服务（``services/emotion_sense.py`` 的 EmotionSenseService）的三条硬约束照旧：
+回调延迟解析、配置每次经 cfg_getter() 现读、``import time`` 后调 ``time.time()``。
 """
 
 from __future__ import annotations
@@ -31,12 +16,13 @@ import asyncio
 import random
 import time
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 from typing import Any
 
-from ..core.affect import normalize_tone_signal
+from plugin.sdk.plugin import Ok, Result
+
 from ..core.state import (
-    _CORE_CONFIG_CACHE_TTL,
+    _AGENT_TIER_SLOT,
+    _HOST_LLM_TIMEOUT_FRAGMENT_SEC,
     _POSITIVE_ACTIONS,
     _PROACTIVE_PAUSE_ACTIONS,
     _TONE_AFFECT_MIN_CONFIDENCE,
@@ -45,59 +31,42 @@ from ..core.state import (
     _TONE_SCREEN_NUDGE_SEC,
     _TONE_WARM_LABELS,
     _LanlanShard,
+    tier_budget_spend,
 )
+from ..services.tone_slot import _parse_tone_result
+from .affect import _feed_tone_affect, normalize_tone_signal
+
+# 停用期的调试登记项引用（与 DebugEntriesMixin._DEBUG_LANLAN_PROP 同值）
+_DEBUG_LANLAN_PROP = {
+    "lanlan": {"type": "string", "description": "目标角色名（缺省 = 宿主当前角色）"},
+}
 
 JsonObject = dict[str, Any]
 
 
-class EmotionSenseService:
-    """语气感知服务：聚合 [emotion_sense] 功能块的判定与分析逻辑。
-
-    构造参数全部是主类能力的延迟解析回调（调用时现取，见模块 docstring
-    硬约束）。logger 同样是延迟解析回调：测试桩在插件构造后才注入
-    p.logger，构造期取 self.logger 会 AttributeError。
-
-    运行态缓存（_csrf_token / _last_tone_error_logged / _core_config_cache）
-    随服务持有；主类仅留 _csrf_token 的 property 代理（tests 直读
-    p._csrf_token），另两者无外部引用点、主类不再代理。shard 的
-    last_turn_marker / last_recent_* / tone_window / last_tone_analysis_ts /
-    last_screen_nudge_ts 等字段保持扁平，由本服务原地读写。
-    """
+class ToneSenseService:
+    """语气感知服务（已停用）。构造参数全部是主类能力的延迟解析回调。"""
 
     def __init__(
         self,
         *,
         http: Callable[..., Awaitable[Any]],
-        # 宿主回环 origin：与 http 拼 URL 用的是同一个 base。宿主 CSRF 守卫
-        # （_validate_local_mutation_request）要求 token ∧ Origin 同时成立，
-        # 写死 48911 在自定义 MAIN_SERVER_PORT 下只能靠它的 hostname 降级分支
-        # 过关（那是为 Docker 端口映射写的），一旦收紧就 403 静默休眠
         api_base: Callable[[], str],
         push: Callable[..., Any],
         cfg_getter: Callable[[], JsonObject],
         mood_enabled: Callable[..., bool],
-        phase_state: Callable[..., Any],
-        # save_mood 是主类的"语气感知收尾落盘"回调（签名保持 (lanlan, shard)→
-        # awaitable 不变）；1.2.2 批次2 起它除 mood 外还补刷 stats/review 并回传
-        # Result——本服务只是 await、按既定语义丢弃返回值，签名允许返回值透传即可
         save_mood: Callable[..., Awaitable[Any]],
         feed_affect: Callable[..., None],
         core_config_loader: Callable[[], JsonObject],
-        core_config_path: Callable[[], Path | None],
         resolve_slot: Callable[..., JsonObject | None],
         post_chat: Callable[..., str | None],
         parse_result: Callable[..., tuple[str, float] | None],
-        # 以下四个把服务内部跨方法调用回绕到主类薄委托（调用时现取），
-        # 保证未来对主类这几个方法做实例级 monkeypatch 后经 _maybe_tone_sense
-        # 间接触发也能命中 patch（不经主类则 patch 失效）
         poll_recent: Callable[..., Awaitable[Any]],
         analyze_tone: Callable[..., Awaitable[Any]],
         correction_check: Callable[..., bool],
         screen_check: Callable[..., bool],
         plugin_id: Callable[[], str],
         logger: Callable[[], Any],
-        # 能力中心接线（1.2.7）：开关判定经主类 _cap_effective（含按角色否决集）；
-        # 未注入时回落旧公式（情绪引擎 ∧ 配置），保留服务单独可测性
         cap_enabled: Callable[..., bool] | None = None,
         gateway_tone: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
@@ -107,11 +76,9 @@ class EmotionSenseService:
         self._push = push
         self._cfg_getter = cfg_getter
         self._mood_enabled = mood_enabled
-        self._phase_state = phase_state
         self._save_mood = save_mood
         self._feed_affect = feed_affect
         self._core_config_loader = core_config_loader
-        self._core_config_path = core_config_path
         self._resolve_slot = resolve_slot
         self._post_chat = post_chat
         self._parse_result = parse_result
@@ -119,21 +86,12 @@ class EmotionSenseService:
         self._analyze_tone = analyze_tone
         self._correction_check = correction_check
         self._screen_check = screen_check
-        # plugin_id 同为延迟解析回调：与其他回调保持同一纪律，杜绝构造期快照
         self._plugin_id = plugin_id
         self._logger = logger
         self._cap_enabled = cap_enabled
-        # 宿主 CSRF token 缓存（GET /health 的 instance_id）；None = 未获取/已失效
         self._csrf_token: str | None = None
-        # 分析端点 error 休眠的节流水位：哨兵 -1000.0 而非 0.0——防 time.monotonic()
-        # 以 0 为纪元的平台把首条 warning 误判为已记录（同主类 _last_bus_error_logged 先例）
         self._last_tone_error_logged = -1000.0
-        # recent 记忆拉取失败 / CSRF 获取失败的节流槽（同哨兵纪律）：此前这两处静默
-        # return None，端点 400/不可达时语气感知全断且零日志（实测排障盲区）
-        self._last_recent_error_logged = -1000.0
         self._last_csrf_error_logged = -1000.0
-        # 宿主 core_config.json 的内存缓存（直连槽位解析用）：(时间戳, 内容)
-        self._core_config_cache: tuple[float, JsonObject] = (-1000.0, {})
 
     # ---- 配置读取（每次经 cfg_getter() 现读，兼容配置整体替换）----
 
@@ -159,21 +117,11 @@ class EmotionSenseService:
         return bool(self._mood_enabled(shard) and self._cfg_getter().get("enabled", True))
 
     def _effective_tone_threshold(self, shard: _LanlanShard) -> float:
-        """筛选模式的置信度阈值 × 阶段灵敏度：潮汐期/回升期/活跃期阈值下移（更激进）。
+        """筛选模式的置信度阈值。
 
-        这是"阶段×情绪"的机制层耦合形态：阶段不改触发概率，改筛选灵敏度。
+        1.5.0 起周期功能已移除，原"阶段灵敏度"（潮汐期/回升期/活跃期阈值下移）随之取消。
         """
-        base = self._tone_float_cfg("confidence_threshold", 0.6)
-        if not bool(self._cfg_getter().get("phase_sensitivity_enabled", True)):
-            return base
-        try:
-            phase = self._phase_state(shard).phase
-        except Exception:  # noqa: BLE001 - 配置异常时不加偏置
-            return base
-        if phase not in ("menstrual", "follicular", "ovulatory"):
-            return base
-        bias = max(0.0, self._tone_float_cfg("phase_sensitivity", 0.15))
-        return max(0.1, base - bias)
+        return self._tone_float_cfg("confidence_threshold", 0.6)
 
     # ---- HTTP 分析通道：CSRF token / 宿主情感槽 / core_config 加载 / 槽位直连 ----
 
@@ -235,38 +183,9 @@ class EmotionSenseService:
             return None
         return normalize_tone_signal(payload.get("emotion"), payload.get("confidence"))
 
-    def _load_core_config(self) -> JsonObject:
-        """读宿主 core_config.json（含明文 key），5 秒内存缓存；文件缺失/JSON 坏 → {}。"""
-        cached_ts, cached_cfg = self._core_config_cache
-        now_mono = time.monotonic()
-        if now_mono - cached_ts < _CORE_CONFIG_CACHE_TTL:
-            return cached_cfg
-        cfg: JsonObject = {}
-        path = self._core_config_path()
-        if path is not None and path.is_file():
-            import json as _json
-
-            try:
-                raw = _json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    cfg = raw
-            except Exception as exc:  # noqa: BLE001 - 坏配置按"无配置"降级，不炸分析链路
-                self._logger().debug("load host core_config.json failed: {}", exc)
-        self._core_config_cache = (now_mono, cfg)
-        return cfg
-
-    async def _aload_core_config(self) -> JsonObject:
-        """`_load_core_config` 的 async 对偶：阻塞读盘丢回线程池。
-
-        经注入的 `core_config_loader` 现取（不快照），所以测试在主类实例上
-        monkeypatch `_load_core_config` 的链路照旧生效。与主类同名同语义，
-        两层各有一个 `a*` 版而不是内联 `to_thread`——对偶性是硬要求。
-        """
-        return await asyncio.to_thread(self._core_config_loader)
-
     async def _analyze_turn_tone_direct(self, text: str, slot: str) -> tuple[str, float] | None:
         """直连所选槽位的端点做五分类分析；解析不出可用端点/请求失败/回复坏 → None 静默降级。"""
-        resolved = self._resolve_slot(await self._aload_core_config(), slot)
+        resolved = self._resolve_slot(await asyncio.to_thread(self._core_config_loader), slot)
         if resolved is None:
             self._logger().debug("tone slot {} unresolved in host core_config, skip analysis", slot)
             return None
@@ -278,96 +197,6 @@ class EmotionSenseService:
         if not raw:
             return None
         return self._parse_result(raw)
-
-    # ---- 主链路：recent.json 水位 diff → 门控 → 分析 → 筛选/校正判定 ----
-
-    async def _poll_recent_turns(
-        self, shard: _LanlanShard, *, lanlan: str, peek: bool = False, advance: bool = True
-    ) -> tuple[str, str] | None:
-        """diff 宿主 recent 记忆文件，返回最新一轮 (用户消息, 她的回复)；无新轮返回 None。
-
-        端点 /api/memory/recent_file 的逻辑文件名必须是 recent_<角色名>.json
-        （宿主 resolve_recent_file_path 的正则 ^recent_(.+)\\.json$，裸 recent.json
-        会 400 静默失败——语气感知全断的实测根因），按 lanlan 定向到该角色的
-        memory/<角色>/recent.json；角色名含非 ASCII 时 URL 编码。
-
-        水位 = "轮数:末轮对话hash"（per-shard）：recent.json 是滚动窗口，
-        条目数不变时旧条目会被新回复挤掉，用户与角色文本一起参与 hash 兜底。
-        - peek=True：只读最新一轮，完全不动水位（调试入口用）；
-        - advance=False：判定是否新轮但不推进水位（门控未过的轮留给下趟，
-          间隔节流不该吞掉这轮分析机会；概率抽查跳过的轮才推进水位——
-          抽样语义就是"这轮不查"）；
-        - 首趟只建基线不分析历史（插件启动时不该对旧对话补分析）。
-
-        性能：宿主响应带 fingerprint 时，指纹未变 = 内容未变，跳过 json 解析与
-        组对遍历直接复用上趟结果（peek 同样安全：返回的本就是同一轮，无副作用）；
-        每趟算出的 marker/末轮缓存在 shard 上（last_recent_marker/last_recent_turn），
-        供 _maybe_tone_sense 门控过后直接推进水位，不必再发起第二次 HTTP。
-        """
-        from urllib.parse import quote as _urlquote
-
-        payload = await self._http(
-            "GET", f"/api/memory/recent_file?filename={_urlquote(f'recent_{lanlan}.json')}"
-        )
-        if not isinstance(payload, dict):
-            now_mono = time.monotonic()
-            if now_mono - self._last_recent_error_logged > 300:
-                self._last_recent_error_logged = now_mono
-                self._logger().warning(
-                    "recent memory poll failed (throttled 5min): lanlan={} —— 端点不可达/文件名不合法/返回非 JSON，语气感知暂停",
-                    lanlan,
-                )
-            return None
-        fingerprint = str(payload.get("fingerprint") or "")
-        if fingerprint and fingerprint == shard.last_recent_fingerprint and shard.last_recent_turn is not None:
-            # 指纹未变：跳过解析，复用上趟算出的 marker 与末轮，走同一套水位判定
-            marker = shard.last_recent_marker
-            latest = shard.last_recent_turn
-        else:
-            content = payload.get("content")
-            if isinstance(content, str):
-                # 部分版本 content 是 JSON 字符串而非已解析的 list
-                import json as _json
-
-                try:
-                    content = _json.loads(content)
-                except (ValueError, TypeError):
-                    return None
-            if not isinstance(content, list) or not content:
-                return None
-            turns: list[tuple[str, str]] = []
-            last_user = ""
-            for item in content:
-                if not isinstance(item, dict):
-                    continue
-                data = item.get("data") if isinstance(item.get("data"), dict) else item
-                text = str(data.get("content") or "")
-                if item.get("type") == "human":
-                    last_user = text
-                elif item.get("type") == "ai" and text:
-                    turns.append((last_user, text))
-            if not turns:
-                return None
-            marker = f"{len(turns)}:{hash(turns[-1])}"
-            latest = turns[-1]
-            # 更新指纹缓存（peek 也更新：指纹相同 = 内容相同，无副作用）；
-            # 宿主不带 fingerprint 时永不缓存，退回每趟全量解析
-            shard.last_recent_marker = marker
-            shard.last_recent_turn = latest
-            if fingerprint:
-                shard.last_recent_fingerprint = fingerprint
-        if peek:
-            return latest
-        if not shard.last_turn_marker:
-            # 基线是无条件水位初始化（不是分析机会），不受 advance 影响
-            shard.last_turn_marker = marker
-            shard.tone_window = []
-            return None
-        if marker == shard.last_turn_marker:
-            return None
-        if advance:
-            shard.last_turn_marker = marker
-        return latest
 
     async def _maybe_tone_sense(self, lanlan: str, shard: _LanlanShard) -> bool:
         """语气感知主入口（tick 驱动，只对当前角色 shard）：门控链 → 分析 → 分模式判定。"""
@@ -532,3 +361,190 @@ class EmotionSenseService:
         )
         self._logger().info("tone screen nudge pushed for {} ({}@{:.2f})", lanlan, label, confidence)
         return True
+
+
+class ToneSenseMixin:
+    """语气感知在主类上的薄委托（已停用，不参与组合）。
+
+    接回时：主类组合本 Mixin，并在 ``__init__`` 里构造 ``self._tone_sense = ToneSenseService(...)``
+    （回调接线参考 1.4.8 的 EmotionSenseService 构造，改为 ``mood_enabled``/``cap_enabled``
+    指向情绪引擎），tick 里在碎片捕获之前调用 ``_maybe_tone_sense``。
+    """
+
+    def _emotion_sense_enabled(self, shard: _LanlanShard | None = None) -> bool:
+        return self._tone_sense._emotion_sense_enabled(shard)
+
+    def _tone_float_cfg(self, key: str, default: float) -> float:
+        return self._tone_sense._tone_float_cfg(key, default)
+
+    def _tone_int_cfg(self, key: str, default: int) -> int:
+        return self._tone_sense._tone_int_cfg(key, default)
+
+    # CSRF token 缓存随服务持有；主类留 property 代理（tests 直读 p._csrf_token）
+    @property
+    def _csrf_token(self) -> str | None:
+        return self._tone_sense._csrf_token
+
+    @_csrf_token.setter
+    def _csrf_token(self, value: str | None) -> None:
+        self._tone_sense._csrf_token = value
+
+    async def _get_csrf_token(self) -> str | None:
+        """宿主 CSRF token = GET /health 的 instance_id（本机回环设计如此）；缓存复用。"""
+        return await self._tone_sense._get_csrf_token()
+
+    async def _analyze_turn_tone(self, text: str, lanlan: str) -> tuple[str, float] | None:
+        """分析文本情绪，返回 (label, confidence)；失败/降级返回 None。
+
+        [emotion_sense].slot 为空或 "emotion"（默认）→ 走宿主 /api/emotion/analysis
+        （宿主情感模型槽）；选其他文本槽位 → 读宿主本地 core_config.json 解析
+        该槽位的 model/base_url/api_key 直连其端点（见 _analyze_turn_tone_direct）。
+        宿主未配模型时端点返回 200+error 字段——检测到即休眠（节流 warning），不当异常处理。
+        请求体只带 text、不带 lanlan_name：纯静默分析，不触发宿主把结果推给前端
+        改头像表情的副作用（本插件只收集情绪信号，不接管表情）。
+        """
+        return await self._tone_sense._analyze_turn_tone(text, lanlan)
+
+    def _parse_tone_result(self, raw: str) -> tuple[str, float] | None:
+        """解析直连模型的五分类 JSON 回复（容错与归一化逻辑在 tone_slot.py）。"""
+        return _parse_tone_result(raw)
+
+    async def _analyze_turn_tone_direct(self, text: str, slot: str) -> tuple[str, float] | None:
+        """直连所选槽位的端点做五分类分析；解析不出可用端点/请求失败/回复坏 → None 静默降级。"""
+        return await self._tone_sense._analyze_turn_tone_direct(text, slot)
+
+    async def _gateway_tone_chat(self, text: str, lanlan: str) -> str | None:
+        shard = await self._ensure_shard(lanlan)
+        if self._agent_tier_gate(shard, _AGENT_TIER_SLOT, ignore_pace=True):
+            return None
+        # Tone shares the daily ceiling, but must not continually postpone the
+        # fragment channel's five-minute pacing window.
+        tier_budget_spend(shard.cycle, str(self._today_str()))
+        await self._save_shard_cycle(lanlan, shard)
+        from ..core.state import _TONE_DIRECT_PROMPT
+
+        return await self._model_gateway.chat(
+            "tone", _TONE_DIRECT_PROMPT + text,
+            timeout_sec=_HOST_LLM_TIMEOUT_FRAGMENT_SEC,
+            max_completion_tokens=160,
+        )
+
+    # 已迁入 emotion_sense.py（A5 服务化第 1 批），同名薄委托
+    def _effective_tone_threshold(self, shard: _LanlanShard) -> float:
+        """筛选模式的置信度阈值 × 阶段灵敏度：潮汐期/回升期/活跃期阈值下移（更激进）。
+
+        这是"阶段×情绪"的机制层耦合形态：阶段不改触发概率，改筛选灵敏度。
+        """
+        return self._tone_sense._effective_tone_threshold(shard)
+
+    def _feed_tone_affect(
+        self, shard: _LanlanShard, label: str, confidence: float, now: float | None = None,
+        weight: float = 1.0,
+    ) -> None:
+        """语气信号积分进连续心情（筛选/校正两种模式都喂；积分数学在 affect.py）。"""
+        signal = normalize_tone_signal(label, confidence)
+        if signal is None or signal[1] < _TONE_AFFECT_MIN_CONFIDENCE:
+            return
+        label, confidence = signal
+        _feed_tone_affect(
+            shard.mood, label, confidence, now=now,
+            arousal_baseline=self._affect_arousal_baseline(), weight=weight,
+        )
+        # 我的日记素材：她的语气分布（weight<1 的用户侧传导不计——评价看
+        # 的是"她的回复是什么语气"，不是用户的语气被如何传导）
+        if weight >= 1.0:
+            self._feed_review_tone(shard, label)
+            # 相处统计：当日语气分布（热力图悬停/月报语气主色），同口径只记主路径
+            self._feed_stats_tone(shard, label)
+
+    async def _save_tone_sense_state(self, lanlan: str, shard: _LanlanShard) -> Result[None]:
+        """语气感知收尾落盘（1.2.2 批次2）：mood 之外补刷 stats 与我的日记素材。
+
+        _feed_tone_affect 把当日语气分布喂进 stats 与 review 素材（纯内存），
+        过去"落盘随 mood 保存搭车"的说法是失真的——_save_shard_mood 只写 mood@
+        一个 key，这批增量实际要等下一条用户消息（whisper）或 shutdown 才被
+        冲刷。这里在语气分析收尾随 mood 一起即时补刷，消灭"内存有、盘上没有"
+        的窗口。stats/review 写失败仅留 warning（_store_write）：感知是后台
+        链路，不该变成会失败的入口；入口语义的 Err 传播见面板与情绪工具。
+        """
+        res = await self._save_shard_mood(lanlan, shard)
+        await self._save_shard_stats(lanlan, shard)
+        if self._review_enabled(shard) and (shard.review or shard.review_stats):
+            await self._save_review_material(lanlan, shard)
+        return res
+
+    async def _maybe_tone_sense(self, lanlan: str, shard: _LanlanShard) -> bool:
+        """语气感知主入口（tick 驱动，只对当前角色 shard）：门控链 → 分析 → 分模式判定。"""
+        return await self._tone_sense._maybe_tone_sense(lanlan, shard)
+
+    def _tone_correction_check(self, lanlan: str, shard: _LanlanShard, label: str) -> bool:
+        """校正模式：label 入趋势窗口，攒满 window_turns 判定一次（多数派），判定后清空。"""
+        return self._tone_sense._tone_correction_check(lanlan, shard, label)
+
+    def _tone_screen_check(
+        self, lanlan: str, shard: _LanlanShard, label: str, confidence: float
+    ) -> bool:
+        """筛选模式：互动情绪浓度超阈值（敏感期下移）→ 中性提醒，10 分钟节流。"""
+        return self._tone_sense._tone_screen_check(lanlan, shard, label, confidence)
+
+    # ---- 调试入口（原 mixins/debug_entries.py，1.5.0 随停用搬来）----
+    _PARKED_DEBUG_ENTRIES = (
+        (
+            "debug_emotion_sense",
+            "调试：立即分析最近一轮互动的语气",
+            "绕过水位/概率/节流门控，立即对最近一轮回复做语气分析，返回 label/置信度/生效阈值/命中分支等全链路判定细节。",
+            {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
+        ),
+    )
+
+    async def _debug_emotion_sense(self, lanlan: str = "", **_: Any):
+        """立即对最近一轮互动做语气分析（peek 不推进水位），返回全链路判定细节。"""
+        name, shard = await self._debug_target_shard(lanlan)
+        turn = await self._poll_recent_turns(shard, lanlan=name, peek=True)
+        if turn is None:
+            return Ok({"analyzed": False, "lanlan": name, "note": "recent.json 里没有可分析的回复。"})
+        user_text, her_text = turn
+        mood_active = self._mood_enabled(shard) and shard.mood.is_active()
+        text = her_text[:500] if mood_active else f"用户：{user_text[:300]}\n她：{her_text[:500]}"
+        result = await self._analyze_turn_tone(text, name)
+        slot = str(self._emotion_sense_cfg.get("slot") or "").strip()
+        payload: JsonObject = {
+            "analyzed": result is not None,
+            "lanlan": name,
+            "mode": "correction" if mood_active else "screen",
+            "mood_action": shard.mood.action if mood_active else "",
+            "enabled": self._emotion_sense_enabled(shard),
+            "check_rate": self._tone_float_cfg("check_rate", 1.0),
+            "effective_threshold": self._effective_tone_threshold(shard),
+            "tone_window": list(shard.tone_window),
+            "her_reply_preview": her_text[:80],
+            "slot": slot,
+        }
+        if slot and slot != "emotion":
+            # 直连路径：回显解析出的 model/脱敏 base_url（只留协议+主机），永不输出 key
+            resolved = self._resolve_tone_slot(await self._aload_core_config(), slot)
+            if resolved is not None:
+                from urllib.parse import urlparse
+
+                host = urlparse(str(resolved["base_url"]))
+                payload["resolved_model"] = resolved["model"]
+                payload["resolved_base_url"] = (
+                    f"{host.scheme}://{host.netloc}/…" if host.netloc else "（已配置）"
+                )
+            else:
+                payload["resolved"] = None
+        if result is not None:
+            label, confidence = result
+            payload["emotion"] = label
+            payload["confidence"] = confidence
+            payload["would_screen_nudge"] = (
+                not mood_active
+                and confidence >= self._effective_tone_threshold(shard)
+                and (label in _TONE_COLD_LABELS or label == "happy")
+            )
+        else:
+            payload["note"] = (
+                "分析失败/降级：检查宿主情感模型配置（或 [emotion_sense].slot 所选槽位的"
+                "端点可达性）、CSRF token 获取；详见插件日志。"
+            )
+        return Ok(payload)

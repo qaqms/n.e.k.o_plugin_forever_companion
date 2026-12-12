@@ -1,9 +1,8 @@
 """多角色（per-lanlan）分片状态测试（0.5.0 重构的核心语义）。
 
-覆盖：两角色周期/情绪/手记隔离、旧版单份数据一次性迁移（含 proactive_prev
+覆盖：两角色开关/手记隔离、旧版单份数据一次性迁移（含 proactive_prev
 水位搬运与幂等）、per-shard interval_n 计数独立、push_message 定向
-（target_lanlan）、主动搭话暂停的引用计数、LLM 工具的 _ctx.lanlan_name 归因、
-面板自动跟随宿主当前角色（dashboard 的 lanlan / lanlan_list 字段）。
+（target_lanlan）、面板自动跟随宿主当前角色（dashboard 的 lanlan / lanlan_list 字段）。
 
 依赖 tests/conftest.py 的 ``plugin_factory_full`` fixture（可指定宿主 HTTP 桩
 与 ctx._current_lanlan）。运行方式（插件目录内）：uv run python -m pytest tests -q
@@ -53,25 +52,12 @@ def _pushes_of(p, message_type):
 # ---------- 两角色状态隔离 ----------
 
 
-def test_two_lanlan_cycle_mood_diary_isolated(plugin_factory_full, tm) -> None:
+def test_two_lanlan_switch_and_diary_isolated(plugin_factory_full, tm) -> None:
     p = plugin_factory_full(http=_HostHttp(current="YUI"))
     run(p._ensure_shard("小灵"))
     assert set(p._lanlan_index) == {"YUI", "小灵"}
     yui = p._get_shard("YUI")
     ling = p._get_shard("小灵")
-
-    # 周期：快进天数各自独立，落盘 key 分开
-    yui.cycle["advance_days"] = 3
-    run(p._save_shard_cycle("YUI", yui))
-    assert not ling.cycle.get("advance_days")
-    assert p.store.data[tm._cycle_key("YUI")]["advance_days"] == 3
-    assert not p.store.data.get(tm._cycle_key("小灵"), {}).get("advance_days")
-
-    # 情绪：工具按 _ctx 归因，只动归属角色的 shard
-    res = run(p.tool_cold_violence(minutes=30, reason="测试", _ctx={"lanlan_name": "YUI"}))
-    assert getattr(res, "value", None)
-    assert yui.mood.action == "ebb_tide"
-    assert ling.mood.action == ""
 
     # 手记：写小灵的，不进 YUI 的；镜像推送定向到归属角色
     run(p.tool_write_diary(entry="小灵的手记", mood="开心", _ctx={"lanlan_name": "小灵"}))
@@ -85,65 +71,6 @@ def test_two_lanlan_cycle_mood_diary_isolated(plugin_factory_full, tm) -> None:
     run(p.toggle())
     assert p._enabled(yui) is False
     assert p._enabled(ling) is True
-
-
-# ---------- 快进与潮汐首日（锚点）互相干扰回归 ----------
-
-
-def test_set_anchor_clears_advance_days(plugin_factory_full, tm) -> None:
-    """快进后再设首日：首日必须落在所设日期上，快进天数清零。
-
-    1.1.3 的 bug：set_anchor 只改锚点不清 advance_days，而阶段计算用
-    effective = today + advance_days 与 anchor 比对，日历上的首日标记
-    因此落在「所设日期 - 快进天数」，用户看到的就是"刚设的首日也被
-    快进了一天"。
-    """
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    shard = p._get_shard("YUI")
-    shard.cycle["advance_days"] = 1
-    run(p._save_shard_cycle("YUI", shard))
-
-    res = run(p.set_anchor(date="2026-09-03"))
-    value = getattr(res, "value", None)
-    assert value and value["anchor_date"] == "2026-09-03"
-    assert value["advance_days"] == 0
-    # 落盘数据同步清零，锚点就是所设日期本身
-    saved = p.store.data[tm._cycle_key("YUI")]
-    assert saved["anchor_date"] == "2026-09-03"
-    assert not saved.get("advance_days")
-    assert shard.cycle["advance_days"] == 0
-
-
-def test_advance_after_set_anchor_still_shifts_clock(plugin_factory_full) -> None:
-    """清零不伤快进本身：重设首日之后再快进，身体时钟照常前移。"""
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    run(p.set_anchor(date="2026-09-03"))
-    res = run(p.advance_days_entry(days=1))
-    value = getattr(res, "value", None)
-    assert value and value["advance_days"] == 1
-
-
-def test_advance_days_is_capped_and_panel_survives(plugin_factory_full) -> None:
-    """超大快进值曾触发 OverflowError，之后面板/开关/设首日全挂，只能 reset_all 连日记一起清。"""
-    from forever_companion.core.cycle import ADVANCE_DAYS_MAX
-
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    res = run(p.advance_days_entry(days=3_000_000))
-    assert res.value["advance_days"] == ADVANCE_DAYS_MAX
-    shard = p._get_shard("YUI")
-    # 旧版已经存下的超大值：计算口同样钳住，面板照常出图
-    shard.cycle["advance_days"] = 10**12
-    result = run(p.dashboard())
-    assert result["status"].get("error") is None
-    assert not hasattr(run(p.set_anchor(date="2026-09-03")), "error")
-
-
-def test_advance_days_rejects_non_integer(plugin_factory_full) -> None:
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    for bad in ("3", 1.5, True, None):
-        res = run(p.advance_days_entry(days=bad))
-        assert str(res.error) == "settings_value_invalid", bad
-    assert int(p._get_shard("YUI").cycle.get("advance_days") or 0) == 0
 
 
 # ---------- 旧版单角色数据迁移 ----------
@@ -229,6 +156,7 @@ def test_interval_n_counters_are_per_shard(plugin_factory_full) -> None:
         http=_HostHttp(current="YUI"),
         tide_extra={"inject_mode": "interval_n", "inject_interval_n": 2},
     )
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
     assert run(p._handle_new_user_message(1.0, "早", "YUI")) is False      # YUI count=1
     assert run(p._handle_new_user_message(2.0, "在吗", "小灵")) is False   # 小灵 count=1（独立计）
     assert run(p._handle_new_user_message(3.0, "第二句", "YUI")) is True   # YUI count=2 → 注入并清零
@@ -246,90 +174,13 @@ def test_interval_n_counters_are_per_shard(plugin_factory_full) -> None:
 # ---------- push_message 定向（target_lanlan） ----------
 
 
-def test_body_whisper_and_mood_instruction_carry_target_lanlan(plugin_factory_full) -> None:
+def test_activity_context_carries_target_lanlan(plugin_factory_full) -> None:
     p = plugin_factory_full(http=_HostHttp(current="YUI"))
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
     run(p._handle_new_user_message(1.0, "你好", "YUI"))  # every_user_message → 立即注入
-    whispers = _pushes_of(p, "body_whisper")
-    assert whispers and all(m.get("target_lanlan") == "YUI" for m in whispers)
-
-    run(p.tool_cold_violence(minutes=30, _ctx={"lanlan_name": "小灵"}))
-    instr = _pushes_of(p, "mood_instruction")
-    assert instr and instr[-1].get("target_lanlan") == "小灵"
-
-
-def test_recovery_line_targets_owning_lanlan(plugin_factory_full, tm, monkeypatch) -> None:
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    now = [1000.0]
-    monkeypatch.setattr(tm.time, "time", lambda: now[0])
-    run(p._apply_mood_action(action="ebb_tide", minutes=20, reason="", timed=True, lanlan="小灵"))
-    now[0] += 21 * 60  # 到期
-    run(p._supervise_once())
-    assert p._get_shard("小灵").mood.action == ""
-    recovery = _pushes_of(p, "mood_recovered")
-    assert len(recovery) == 1
-    assert recovery[0].get("target_lanlan") == "小灵"
-
-
-def test_reconcile_nudge_targets_owning_lanlan(plugin_factory_full) -> None:
-    p = plugin_factory_full(http=_HostHttp(current="YUI", master=False))
-    run(p.set_mood(action="shallow_reef", minutes=30, _ctx={"lanlan_name": "小灵"}))
-    n0 = len(p._pushed)
-    run(p._maybe_nudge_reconcile("对不起嘛，别生气了", "小灵"))
-    nudges = _pushes_of(p, "reconcile_nudge")[0:]
-    assert len(nudges) == 1
-    assert nudges[0].get("target_lanlan") == "小灵"
-    assert len(p._pushed) > n0
-
-
-# ---------- 主动搭话引用计数 ----------
-
-
-def test_proactive_refcount_pause_and_resume_single_lanlan(plugin_factory_full) -> None:
-    http = _HostHttp(current="YUI", master=True)
-    p = plugin_factory_full(http=http)
-    run(p.set_mood(action="ebb_tide", minutes=30, _ctx={"lanlan_name": "YUI"}))
-    assert http.master is False  # 暂停
-    assert p._proactive_state["prev"] == {"master": True}
-    assert p._proactive_state["paused_by"] == ["YUI"]
-    run(p.tool_feeling_better(_ctx={"lanlan_name": "YUI"}))
-    assert http.master is True  # 全部解除 → 恢复原值
-    assert p._proactive_state["prev"] is None
-    assert p._proactive_state["paused_by"] == []
-
-
-def test_proactive_refcount_two_lanlan_partial_release_stays_paused(plugin_factory_full) -> None:
-    http = _HostHttp(current="YUI", master=True)
-    p = plugin_factory_full(http=http)
-    run(p.set_mood(action="ebb_tide", minutes=30, _ctx={"lanlan_name": "YUI"}))
-    run(p.set_mood(action="sea_fog", minutes=30, _ctx={"lanlan_name": "小灵"}))
-    assert sorted(p._proactive_state["paused_by"]) == ["YUI", "小灵"]
-    assert http.master is False
-    posts = len([c for c in http.calls if c[0] == "POST"])
-
-    # A 解除：B 仍有生效情绪 → 仍暂停，且不重复写开关
-    run(p.tool_feeling_better(_ctx={"lanlan_name": "YUI"}))
-    assert p._proactive_state["paused_by"] == ["小灵"]
-    assert http.master is False
-    assert len([c for c in http.calls if c[0] == "POST"]) == posts
-
-    # B 也解除 → 恢复
-    run(p.tool_feeling_better(_ctx={"lanlan_name": "小灵"}))
-    assert http.master is True
-    assert p._proactive_state["prev"] is None
-    assert p._proactive_state["paused_by"] == []
-
-
-# ---------- LLM 工具 _ctx 归因 ----------
-
-
-def test_llm_tools_attribute_by_ctx_lanlan_name(plugin_factory_full) -> None:
-    p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    run(p.tool_want_comfort(reason="委屈", _ctx={"lanlan_name": "小灵"}))
-    assert p._get_shard("小灵").mood.action == "seek_harbor"
-    assert p._get_shard("YUI").mood.action == ""
-    # 无 _ctx：归因宿主当前角色（HTTP 权威解析 = YUI）
-    run(p.tool_perfunctory(minutes=5))
-    assert p._get_shard("YUI").mood.action == "shallow_reef"
+    run(p._handle_new_user_message(2.0, "你好", "小灵"))
+    pushes = _pushes_of(p, "activity_context")
+    assert [m.get("target_lanlan") for m in pushes] == ["YUI", "小灵"]
 
 
 # ---------- 面板跟随宿主当前角色 / 设置拆分 ----------
@@ -357,24 +208,25 @@ def test_dashboard_follows_current_lanlan(plugin_factory_full) -> None:
 
 def test_update_settings_splits_per_char_and_global(plugin_factory_full, tm) -> None:
     p = plugin_factory_full(http=_HostHttp(current="YUI"))
-    res = run(p.update_settings(cycle_length=30, inject_interval_n=5))
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
+    res = run(p.update_settings(inject_interval_n=5))
     assert getattr(res, "value", None)
     yui = p._get_shard("YUI")
-    # per-character 字段进 shard.params，全局字段进 settings 覆盖层
-    assert yui.cycle["params"]["cycle_length"] == 30
+    # 全局字段进 settings 覆盖层
     assert p._settings_override["tide"]["inject_interval_n"] == 5
     assert p._tide_cfg["inject_interval_n"] == 5
     assert p.store.data[tm._STORE_SETTINGS]["tide"]["inject_interval_n"] == 5
-    # 其他角色不受影响
-    ling = run(p._ensure_shard("小灵"))
-    assert not ling.cycle.get("params")
-    # enabled 走 shard 且 prime 注入定向
+    # 周期参数已移除：旧字段不再被接受为设置项
+    assert "cycle_length" not in p._settings_snapshot()
+    # enabled 走 shard（按角色），其他角色不受影响，且 prime 注入定向
     run(p.update_settings(enabled=False))
     assert yui.cycle["enabled"] is False
     assert p._enabled(yui) is False
+    ling = run(p._ensure_shard("小灵"))
+    assert p._enabled(ling) is True
     run(p.update_settings(enabled=True))
-    whispers = _pushes_of(p, "body_whisper")
-    assert whispers and whispers[-1].get("target_lanlan") == "YUI"
+    pushes = _pushes_of(p, "activity_context")
+    assert pushes and pushes[-1].get("target_lanlan") == "YUI"
 
 
 # ---------- 角色数据轻量管理：摘要列表 / 孤儿标注 / 清除孤儿 ----------
@@ -385,22 +237,18 @@ def _summary_of(ctx, name):
 
 
 def test_dashboard_lanlan_list_summary_and_orphan(plugin_factory_full, tm) -> None:
-    """lanlan_list 升级为摘要对象列表；在索引但不在宿主名单的角色标 orphan=True。"""
+    """lanlan_list 为摘要对象列表 {name, enabled, orphan}；在索引但不在宿主名单的角色标 orphan=True。"""
     http = _HostHttp(current="YUI", known={"YUI", "小灵"})
     p = plugin_factory_full(http=http)
     run(p._ensure_shard("小灵"))
     run(p._ensure_shard("幽灵"))  # 已从宿主删除的残留角色
-    run(p.tool_cold_violence(minutes=30, _ctx={"lanlan_name": "小灵"}))
 
     ctx = run(p.dashboard())
     yui = _summary_of(ctx, "YUI")
+    assert set(yui) == {"name", "enabled", "orphan"}
     assert yui["enabled"] is True
-    assert yui["phase"] in ("menstrual", "follicular", "ovulatory", "luteal", "before_start")
-    assert yui["mood_active"] is False
     assert yui["orphan"] is False
-    ling = _summary_of(ctx, "小灵")
-    assert ling["mood_active"] is True
-    assert ling["orphan"] is False
+    assert _summary_of(ctx, "小灵")["orphan"] is False
     ghost = _summary_of(ctx, "幽灵")
     assert ghost["orphan"] is True
     assert ghost["enabled"] is True  # 无 shard 覆写时回落全局 enabled
@@ -505,79 +353,6 @@ def test_prune_lanlan_rejects_unknown_name(plugin_factory_full) -> None:
     p = plugin_factory_full(http=_HostHttp(current="YUI", known={"YUI"}))
     res = run(p.prune_lanlan(lanlan="不存在"))
     assert getattr(res, "error", None) is not None
-
-
-
-# ---------- 随机化默认锚点（0.9.1） ----------
-
-
-
-
-
-def test_fresh_lanlan_gets_randomized_luteal_anchor(plugin_factory_full, tm) -> None:
-
-    """新角色无锚点时：默认锚点随机落在平稳期（不是今天=潮汐日第一天的旧默认）。"""
-
-    p = plugin_factory_full(
-
-        http=_HostHttp(current="YUI"),
-
-        tide_extra={"anchor_date": ""},  # 配置层锚点留空 -> 走随机默认
-
-    )
-
-    shard = p._get_shard("YUI")
-
-    anchor_raw = str(shard.cycle.get("anchor_date") or "").strip()
-
-    assert anchor_raw, "randomized anchor should be assigned on refresh"
-
-    from datetime import date as date_cls
-
-
-
-    anchor = tm.parse_anchor_date(anchor_raw)
-
-    state = p._current_phase_state(shard)
-
-    assert state.phase == "luteal", f"fresh anchor landed on {state.phase}"
-
-    assert state.days_until_next_period >= 3, "should keep tail days before next tide"
-
-    # 锚点通常在过去（周期循环反推）；单极小概率同日也不该触发（luteal 已保证）
-
-    assert anchor <= date_cls.today() or anchor_raw
-
-
-
-
-
-def test_randomized_anchor_persists_across_refresh(plugin_factory_full, tm) -> None:
-
-    """随机锚点固化：再次 refresh 不重新随机（重启语义）。"""
-
-    p = plugin_factory_full(
-
-        http=_HostHttp(current="YUI"),
-
-        tide_extra={"anchor_date": ""},
-
-    )
-
-    shard = p._get_shard("YUI")
-
-    first = str(shard.cycle.get("anchor_date") or "")
-
-    assert first
-
-    # 二次 refresh（模拟重启后的配置重载）：锚点已写入 shard.cycle，不再变化
-
-    run(p._refresh_config())
-
-    second = str(shard.cycle.get("anchor_date") or "")
-
-    assert first == second
-
 
 
 # ---------- 破坏性入口的角色核对（确认框弹着时换了角色） ----------

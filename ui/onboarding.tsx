@@ -144,9 +144,6 @@ function EnableStep(props: { t: TFunc; enabled: boolean; canToggle: boolean; onE
         </div>
       )}
       <p className="tm-ob-note">
-        {t("onboarding.enable.anchor", { defaultValue: "插件已随机设置周期起点。起点和周期长度可在「周期」页调整。" })}
-      </p>
-      <p className="tm-ob-note">
         {t("onboarding.enable.where", { defaultValue: "之后可在面板顶部随时开启或关闭模拟。" })}
       </p>
     </div>
@@ -155,7 +152,6 @@ function EnableStep(props: { t: TFunc; enabled: boolean; canToggle: boolean; onE
 
 function ChannelStep(props: { t: TFunc; channelStatus?: ChannelStatus }) {
   const { t, channelStatus } = props
-  const tone = (channelStatus && channelStatus.tone) || {}
   const fragments = (channelStatus && channelStatus.fragments) || {}
   const review = (channelStatus && channelStatus.review) || {}
   return (
@@ -164,11 +160,6 @@ function ChannelStep(props: { t: TFunc; channelStatus?: ChannelStatus }) {
         {t("onboarding.channels.lead", { defaultValue: "以下功能需要模型支持。这里先查看通道状态；暂不可用的功能不会影响正常聊天。" })}
       </p>
       <div className="tm-ob-chans">
-        <ChanRow
-          t={t}
-          name={t("onboarding.channels.tone", { defaultValue: "语气感知 · 分析互动语气" })}
-          ch={tone}
-        />
         <ChanRow
           t={t}
           name={t("onboarding.channels.fragments", { defaultValue: "对话片段 · 保存重要表达" })}

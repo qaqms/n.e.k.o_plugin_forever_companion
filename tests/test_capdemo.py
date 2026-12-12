@@ -58,7 +58,7 @@ def test_demo_stories_cover_exactly_the_managed_capabilities() -> None:
     stories = _literal("DEMO_STORIES")
     managed = {key for key, spec in CAPABILITY_SPECS.items() if spec.managed}
     assert set(stories) == managed, "Demo stories must cover managed capabilities without extra IDs"
-    assert len(stories) == 10, "Update the demo acceptance matrix when managed capabilities change"
+    assert len(stories) == 8, "Update the demo acceptance matrix when managed capabilities change"
     for capability, story in stories.items():
         assert set(story) == STORY_FIELDS, f"{capability}: missing or unexpected story fields"
         assert story["scene"] in SCENES, f"{capability}: unknown visual scene"

@@ -1,4 +1,4 @@
-"""分片基建与配置状态：shard 存取 / 当前角色解析 / 周期参数 / 落盘 / legacy 迁移。
+"""分片基建与配置状态：shard 存取 / 当前角色解析 / 总开关 / 落盘 / legacy 迁移。
 
 拆分自 __init__.py（方法逐字搬移，仅换文件与导入）；经 Mixin 组合回
 ForeverCompanionPlugin。含：_get_shard/_ensure_shard 的惰性载入、
@@ -19,12 +19,6 @@ from uuid import uuid4
 from plugin.sdk.plugin import Err, Ok, Result, SdkError
 
 from ..core.backup import json_bytes
-from ..core.cycle import (
-    compute_phase_state,
-    derive_cycle_params,
-    parse_anchor_date,
-    randomized_default_anchor,
-)
 from ..core.journal import journal_entries, migrate_weekly_to_pages
 from ..core.onboarding import norm_guide_record
 from ..core.state import (
@@ -42,7 +36,6 @@ from ..core.state import (
     _STORE_MOOD,
     _STORE_PROACTIVE,
     _STORE_SETTINGS,
-    _cfg_int,
     _cfg_section,
     _cycle_key,
     _diary_key,
@@ -390,9 +383,9 @@ class ShardsMixin:
     async def _refresh_config(self) -> None:
         """加载全局配置：plugin.toml 默认值 + Store settings 覆盖层（权威）。
 
-        这里只产全局配置（注入策略/提示词/时区等）；per-character 的开关/锚点/
-        周期参数在 shard 上，读取时按"全局默认 ← shard.params 覆盖 ← shard.anchor_date"
-        合成（见 _cycle_params）。Steam 环境下配置文件持久化常超时（4.5s 硬上限），
+        这里只产全局配置（注入策略/时区等）；per-character 的总开关在 shard.cycle 上
+        （存储键 cycle@<角色> 沿用旧名，1.5.0 起不再含周期参数的语义）。
+        Steam 环境下配置文件持久化常超时（4.5s 硬上限），
         因此用户在面板改过的设置以 PluginStore 为准，重启不丢。
         """
         raw = await self.config.dump(timeout=5.0)
@@ -406,6 +399,7 @@ class ShardsMixin:
         emotion_sense = _cfg_section(cfg.get("emotion_sense"))
         stats_cfg = _cfg_section(cfg.get("stats"))
         birthday_cfg = _cfg_section(cfg.get("birthday"))
+        bond_cfg = _cfg_section(cfg.get("bond"))
         capabilities = _cfg_section(cfg.get("capabilities"))
 
         # Store 全局覆盖层：面板保存过的全局字段优先于 toml 默认
@@ -418,13 +412,10 @@ class ShardsMixin:
         emotion_sense.update(_cfg_section(self._settings_override.get("emotion_sense")))
         stats_cfg.update(_cfg_section(self._settings_override.get("stats")))
         birthday_cfg.update(_cfg_section(self._settings_override.get("birthday")))
+        bond_cfg.update(_cfg_section(self._settings_override.get("bond")))
         capabilities.update(_cfg_section(self._settings_override.get("capabilities")))
 
         self._tide_cfg = tide
-        phases = _cfg_section(tide.get("phases"))
-        self._phases_cfg = {key: _cfg_section(val) for key, val in phases.items()}
-        words = tide.get("forbidden_words")
-        self._forbidden_words = [str(w) for w in words] if isinstance(words, list) else []
         self._mood_cfg = mood
         self._fragments_cfg = fragments
         self._journal_cfg = journal
@@ -433,104 +424,17 @@ class ShardsMixin:
         self._emotion_sense_cfg = emotion_sense
         self._stats_cfg = stats_cfg
         self._birthday_cfg = birthday_cfg
+        self._bond_cfg = bond_cfg
         self._caps_cfg = capabilities
-
-        # 锚点缺失（shard 与全局配置都没有）：随机化的默认锚点--反推一个日期
-        # 使"今天"落在本轮平稳期的随机位置（见 cycle.randomized_default_anchor）。
-        # 装完前几天必是平稳期、每次安装起点各不相同。1.2.2 审查轮（P4）起
-        # 可信会话当场落盘固化（重启不重新随机，也不依赖后续任意 cycle 写捎带）；
-        # 不可信会话只写内存——此刻落盘就是幻影覆写（不写配置文件，见上）
-        if not str(tide.get("anchor_date") or "").strip():
-            today = self._today_str(tide)
-            for lanlan, shard in list(self._shards.items()):  # 循环里有 await：先拍快照
-                if shard.loaded and not str(shard.cycle.get("anchor_date") or "").strip():
-                    params = self._effective_cycle_settings(shard)
-                    anchor = randomized_default_anchor(
-                        today=today,
-                        cycle_length=int(params["cycle_length"]),
-                        period_length=int(params["period_length"]),
-                        ovulation_day=int(params["ovulation_day"]),
-                        ovulation_window=int(params["ovulation_window"]),
-                    )
-                    shard.cycle["anchor_date"] = anchor.isoformat()
-                    if self._state_trusted:
-                        await self._save_shard_cycle(lanlan, shard)
-                    self.logger.info(
-                        "randomized default anchor {} assigned (luteal-phase start)",
-                        anchor.isoformat(),
-                    )
-
-    def _shard_params(self, shard: _LanlanShard) -> JsonObject:
-        params = shard.cycle.get("params")
-        return params if isinstance(params, dict) else {}
-
-    def _auto_derive(self, shard: _LanlanShard | None = None) -> bool:
-        """自动演算开关：开启时潮汐期长度/活跃日/活跃窗口由周期长度推导。"""
-        params = self._shard_params(shard or self._current_shard())
-        if "auto_derive" in params:
-            return bool(params["auto_derive"])
-        return bool((self._tide_cfg or {}).get("auto_derive", True))
-
-    def _effective_cycle_settings(self, shard: _LanlanShard | None = None) -> JsonObject:
-        """某角色生效的周期参数：shard.params 覆盖全局默认；自动演算开启时由周期长度推导。"""
-        shard = shard or self._current_shard()
-        params = self._shard_params(shard)
-        tide = self._tide_cfg or {}
-        cycle_length = _cfg_int(
-            params, "cycle_length", _cfg_int(tide, "cycle_length", 28, lo=10, hi=90), lo=10, hi=90
-        )
-        if self._auto_derive(shard):
-            return derive_cycle_params(cycle_length)
-        return {
-            "cycle_length": cycle_length,
-            "period_length": _cfg_int(
-                params, "period_length", _cfg_int(tide, "period_length", 5, lo=1, hi=14), lo=1, hi=14
-            ),
-            "ovulation_day": _cfg_int(
-                params, "ovulation_day", _cfg_int(tide, "ovulation_day", 14, lo=2, hi=89), lo=2, hi=89
-            ),
-            "ovulation_window": _cfg_int(
-                params, "ovulation_window", _cfg_int(tide, "ovulation_window", 3, lo=1, hi=5), lo=1, hi=5
-            ),
-        }
-
-    def _cycle_params(self, shard: _LanlanShard | None = None) -> JsonObject:
-        """合成某角色的完整周期参数：全局默认 ← shard.params 覆盖 ← shard.anchor_date。"""
-        shard = shard or self._current_shard()
-        anchor_raw = str(shard.cycle.get("anchor_date") or "").strip()
-        if not anchor_raw:
-            anchor_raw = str(self._tide_cfg.get("anchor_date") or "").strip()
-        if not anchor_raw:
-            # shard 与全局都缺锚点：随机化兜底（正常路径下 _refresh_config 已落
-            # 随机默认值；这里只是异常路径的兜底，同样取平稳期随机位置）
-            today = self._today_str()
-            params = self._effective_cycle_settings(shard)
-            anchor_raw = randomized_default_anchor(
-                today=today,
-                cycle_length=int(params["cycle_length"]),
-                period_length=int(params["period_length"]),
-                ovulation_day=int(params["ovulation_day"]),
-                ovulation_window=int(params["ovulation_window"]),
-            ).isoformat()
-        return {
-            "anchor": parse_anchor_date(anchor_raw),
-            **self._effective_cycle_settings(shard),
-            "advance_days": max(0, int(shard.cycle.get("advance_days") or 0)),
-        }
 
     def _enabled(self, shard: _LanlanShard | None = None) -> bool:
         shard = shard or self._current_shard()
         enabled = shard.cycle.get("enabled")
         if enabled is None:
             # 与 plugin.toml [tide] enabled = false 一致：配置缺失时保持关闭（fail-closed）。
-            # 新角色 shard 没有任何覆写时同样回落到这里——默认不对未设置的角色开启模拟
+            # 新角色 shard 没有任何覆写时同样回落到这里——默认不对未设置的角色开启插件
             enabled = bool((self._tide_cfg or {}).get("enabled", False))
         return bool(enabled)
-
-    def _current_phase_state(self, shard: _LanlanShard | None = None):
-        params = self._cycle_params(shard)
-        today = self._today_str()
-        return compute_phase_state(today=today, **params)
 
     @property
     def _store_ready(self) -> bool:

@@ -40,6 +40,7 @@ PANEL_SURFACES = [
     ROOT / "mixins" / "dashboard.py",
     ROOT / "mixins" / "capabilities.py",
     ROOT / "mixins" / "shards.py",
+    ROOT / "mixins" / "bond.py",
 ]
 
 # 稳定码 → 非 camelCase 末段的既有键（白名单：本轮之前就存在的 code-driven 惯例）
@@ -192,5 +193,5 @@ def test_new_note_codes_not_regressing_to_sentences() -> None:
         src = path.read_text(encoding="utf-8")
         for frag in banned_fragments:
             assert frag not in src, f"{path.name} 又出现了被 i18n 契约淘汰的裸串: {frag!r}"
-    # 同时确认这些语义已改由码承载
-    assert "no_active_mood" in codes and "mood_applied" in codes
+    # 同时确认这些语义已改由码承载（情绪两码随 1.5.0 情绪系统停用移到 mood/，不在主流程）
+    assert "no_active_mood" not in codes and "mood_applied" not in codes

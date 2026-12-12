@@ -1,48 +1,27 @@
-# 潮汐时刻 配置示例
-# 业务配置直接写在 plugin.toml 的 [tide] / [mood] 段；
+# 永远的陪伴 配置示例
+# 业务配置直接写在 plugin.toml 的 [tide] / [fragments] 等段；
 # 此文件仅用于展示可覆盖的运行时默认值（不能包含任何 [plugin*] 表）。
 #
 # 说明：用户在面板中修改的设置以 PluginStore 为权威（重启不丢），
 # plugin.toml 只承载出厂默认值。下面给出各字段的合法取值示例。
 #
-# 多角色作用域（0.5.0 起）：周期参数（enabled/anchor_date/auto_derive/
-# cycle_length/period_length/ovulation_day/ovulation_window/advance_days）
-# 是每个角色（lanlan）独立的——本文件中的值只是"新角色的默认值"，面板里
-# 修改周期参数只作用于当前查看的角色；其余设置（inject_*、trigger_keywords、
-# phase_openers、activity_context、timezone、forbidden_words、debug_mode、
-# [tide.phases.*]、[mood]、[fragments]、[journal]、[review]、[stats]、
-# [capabilities]、[emotion_sense]）为全局共享，所有角色共用一份。
+# 多角色作用域：插件总开关（[tide].enabled）是每个角色（lanlan）独立的——
+# 本文件中的值只是"新角色的默认值"；其余设置（inject_*、trigger_keywords、
+# activity_context、timezone、debug_mode、[fragments]、[journal]、[review]、
+# [stats]、[birthday]、[capabilities]）为全局共享，所有角色共用一份。
 
 [tide]
-enabled = false              # 总开关：默认关闭，安装后请在面板手动开启（知情同意）
-anchor_date = ""             # 潮汐首日，格式 YYYY-MM-DD；留空则首启随机落在平稳期某天（装完前几天不会立刻是潮汐日）
-auto_derive = true           # true：潮汐期长度/活跃日/活跃窗口由周期长度自动演算
-cycle_length = 28            # 周期长度（天），合法区间 [10, 90]
-period_length = 5            # 潮汐期长度（天），仅 auto_derive = false 时生效
-ovulation_day = 14           # 活跃日（周期第几天），仅 auto_derive = false 时生效
-ovulation_window = 3         # 活跃窗口半径（活跃日前后各 N 天），范围 [1, 5]
-inject_mode = "interval_n"   # every_user_message | interval_n | on_trigger | off
+# 段名沿用 [tide] 以兼容旧配置；1.5.0 起周期/日历移除，旧周期键会被忽略
+enabled = false              # 插件总开关：默认关闭，安装后请在面板手动开启（知情同意）
+inject_mode = "interval_n"   # 活动感知注入策略：every_user_message | interval_n | on_trigger | off
 inject_interval_n = 3        # interval_n 模式下每 N 条用户消息注入一次
 trigger_keywords = ["今天感觉怎么样", "状态", "累不累", "心情"]  # on_trigger 模式下的触发关键词
-advance_days = 0             # 面板「快进」按钮累加的偏移天数；由面板写入，不建议手改
-phase_openers = true         # 进入新阶段时让她主动开口一次
-activity_context = true      # 活动感知：把"用户在不在/在专注什么"纳入轻语
+activity_context = true      # 活动感知：把"用户在不在/在专注什么"递给她；内容不变不重复递
 timezone = "auto"            # auto = 系统本地时区；也可填 IANA 名称如 Asia/Shanghai
 debug_mode = false           # 开启后注册一组 debug_* 调试入口（把机制快进到秒级可验证）；默认关闭、零痕迹
-forbidden_words = ["月经", "经期", "生理期", "排卵期", "激素"]  # 示例只列 5 项，出厂默认表更长（可自由增删）
-
-# 每个阶段可配置：主体感受（prompt）、早/午/晚微调（time_*）、情绪倾向（mood_note）
-[tide.phases.menstrual]
-prompt = "今天整个人有点沉，提不起劲，回复会比平时短。"
-time_morning = "刚睡醒的那会儿最难受。"
-time_afternoon = "下午身体慢慢适应了些，但倦意还在。"
-time_night = "夜越深心绪越低，想被人陪着但不说破。"
-mood_note = "这个阶段你的情绪更敏感：更容易觉得委屈、更想被温柔对待。"
-
-# [tide.phases.follicular] / [tide.phases.ovulatory] / [tide.phases.luteal] 同构，
-# 省略的字段回退为内置默认值。
 
 [mood]
+# ⚠ 1.5.0 起情绪系统暂停使用：本段与 [emotion_sense] 仅为兼容保留，修改不产生效果
 enabled = true                     # 关闭后情绪工具调用会被拒绝（工具仍对模型可见）
 default_action_minutes = 10        # 限时情绪动作的默认持续时长（分钟），范围 [1, 720]
 open_action_timeout_minutes = 20  # 求安抚的兜底自动解除阈值；0 = 关闭兜底，上限 1440
@@ -115,7 +94,14 @@ enabled = true                   # 能力中心 birthday 闸；false 后不再�
 keep_diary = true                # 当天自动在时光日记留一条纪念手记（插件代笔、可单删）
 date = ""                        # 主人生日 YYYY-MM-DD；年份只用于日期合法性校验，从不参与年龄计算
 
+[bond]
+# 「状态」（1.6.0）：按聊天判断亲近程度（纯真三/二/一 · 正常 · 恋慕一/二/三），两段 agent 槽位分析。
+enabled = true                   # 能力中心 bond 闸；false 后不再分析，已有状态保留
+interval_minutes = 7             # 分析间隔（分钟，5~60），发出筛选请求才开始计时
+daily_limit = 50                 # 每天最多几次完整分析（0~50）
+
 [emotion_sense]
+# ⚠ 1.5.0 起暂停使用（见 [mood] 段说明）
 # 语气感知（0.6.x）：在她回复完成后异步分析这轮互动的情绪（零延迟，不挡生成链路）。
 # 两种模式：无情绪动作时的"筛选"（情绪浓度高才提醒她记录心情，闲聊跳过）；
 # 情绪动作生效中的"校正"（语气趋势转暖/转冷时提醒她把面板状态切回）。只提醒，不自动切状态。

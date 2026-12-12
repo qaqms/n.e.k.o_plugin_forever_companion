@@ -374,29 +374,6 @@ def test_prune_lanlan_removes_review_keys(plugin_factory_full, tm) -> None:
     assert "review@孤儿" not in p.store.data
 
 
-def test_mood_action_origins_recorded(plugin_factory) -> None:
-    """set_mood（用户命令）标 origin=user；LLM 工具路径标 origin=self。"""
-    p = plugin_factory()
-    monkey = pytest.MonkeyPatch()
-
-    async def fake_resolve():
-        return "default"
-
-    monkey.setattr(p, "_resolve_current_lanlan", fake_resolve)
-    try:
-        run(p.set_mood(action="ebb_tide", minutes=10, reason="测试"))
-        shard = p._get_shard("default")
-        actions = shard.review_stats.get("actions") or []
-        assert actions == [{"action": "ebb_tide", "origin": "user"}]
-
-        # LLM 工具路径（tool_cold_violence）标 self
-        run(p.tool_cold_violence(minutes=10, reason="测试"))
-        actions = p._get_shard("default").review_stats["actions"]
-        assert actions[-1] == {"action": "ebb_tide", "origin": "self"}
-    finally:
-        monkey.undo()
-
-
 def _stub_model(p, monkey, reply="这段时间他常来陪她聊天。"):
     monkey.setattr(p, "_resolve_tone_slot", lambda cfg, slot: {"base_url": "http://x", "api_key": "k", "model": "m"})
     monkey.setattr(p, "_post_chat_completion", lambda *a, **k: reply)
@@ -555,7 +532,6 @@ def test_dashboard_exposes_review_writing_and_invite_pending(plugin_factory) -> 
     assert payload["journal_invite_pending"] is True
 
 
-
 def test_slot_dormancy_diagnosis_free_route_vs_no_model(tm) -> None:
     """休眠原因诊断：免费路由（宿主防滥用边界）与未配模型给出不同指引。"""
     # 免费路由：core=free + assist=free（Steam 免费版的典型形态）
@@ -601,7 +577,7 @@ def test_slot_dormancy_hint_actionable(plugin_factory, tm) -> None:
 
 
 def test_dashboard_channel_status_and_week_activity(plugin_factory, tm) -> None:
-    """总览/通道卡数据面：channel_status 三通道状态灯 + week_activity 近 7 天活跃度。"""
+    """总览/通道卡数据面：channel_status 两通道状态灯 + week_activity 近 7 天活跃度。"""
     from datetime import timedelta
 
     p = plugin_factory()
@@ -622,7 +598,7 @@ def test_dashboard_channel_status_and_week_activity(plugin_factory, tm) -> None:
         ]
         payload = run(p.dashboard())
         cs = payload["channel_status"]
-        assert cs["tone"]["enabled"] is True and cs["tone"]["dormant_reason"] == ""
+        assert "tone" not in cs  # 1.5.0 语气感知停用，通道状态只剩两路
         assert cs["fragments"]["dormant_reason"] == "free_route"
         assert cs["review"]["dormant_reason"] == "free_route"
         assert payload["week_activity"] == 2

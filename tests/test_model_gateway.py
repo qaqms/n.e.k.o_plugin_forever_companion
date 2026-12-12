@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from forever_companion.core.state import _CYCLE_AGENT_BUDGET_LAST_TS, tier_budget_used
+from forever_companion.core.state import tier_budget_used
 from forever_companion.services.model_gateway import ModelGateway
 
 
@@ -91,32 +91,15 @@ def test_cancellation_propagates_without_changing_gateway_readiness():
     assert gateway.readiness("writing") == "unverified"
 
 
-def test_tone_gateway_uses_tone_usage_and_keeps_fragment_pacing(plugin_factory_full):
-    plugin = plugin_factory_full()
-    models, calls = client_for('{"emotion":"happy","confidence":0.9}')
-    plugin.ctx.models = models
-    plugin._emotion_sense_cfg["slot"] = "gateway"
-    shard = plugin._get_shard("default")
-    shard.cycle[_CYCLE_AGENT_BUDGET_LAST_TS] = 123.0
-    before = tier_budget_used(shard.cycle, str(plugin._today_str()))
-    result = asyncio.run(plugin._analyze_turn_tone("An enjoyable day.", "default"))
-    assert result == ("happy", 0.9)
-    assert calls[0]["model"] == "tone"
-    assert shard.cycle[_CYCLE_AGENT_BUDGET_LAST_TS] == 123.0
-    assert tier_budget_used(shard.cycle, str(plugin._today_str())) == before + 1
-    assert len(calls) == 1
-
-
 def test_gateway_settings_survive_reload(plugin_factory_full, tm):
     plugin = plugin_factory_full()
     result = asyncio.run(plugin.update_settings(
-        fragments_mode="gateway", review_mode="gateway", tone_slot="gateway",
+        fragments_mode="gateway", review_mode="gateway",
     ))
     assert isinstance(result, tm.Ok)
     asyncio.run(plugin._refresh_config())
     assert plugin._fragments_cfg["mode"] == "gateway"
     assert plugin._review_cfg["mode"] == "gateway"
-    assert plugin._emotion_sense_cfg["slot"] == "gateway"
 
 
 def test_gateway_circuit_retries_after_rebinding_window(plugin_factory_full, monkeypatch):

@@ -18,16 +18,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from plugin.sdk.plugin import Err, Result
+from plugin.sdk.plugin import Err
 
-from ..core.affect import _feed_tone_affect, normalize_tone_signal
 from ..core.fragments import (
     build_fragment_prompt,
     fragment_record,
     parse_fragment_response,
     quote_grounded,
-    recall_fragments,
-    should_nudge_fight,
 )
 from ..core.fragments import build_review_prompt as build_memory_review_prompt
 from ..core.fragments import parse_review_response as parse_memory_review_response
@@ -43,7 +40,6 @@ from ..core.memory import (
     last_policy_time,
     maintain_memories,
     mark_review_attempt,
-    memory_state,
     metadata,
     new_metadata,
     review_candidates,
@@ -76,7 +72,6 @@ from ..core.state import (
     _FRAGMENT_DEFAULT_CONFIDENCE,
     _FRAGMENT_DEFAULT_DAILY_LIMIT,
     _FRAGMENT_DEFAULT_MIN_INTERVAL_SEC,
-    _FRAGMENT_DEFAULT_NUDGE_GAP_MIN,
     _FRAGMENT_DEFAULT_SLOT,
     _FRAGMENT_MAX_DAILY_LIMIT,
     _FRAGMENT_MIN_DAILY_LIMIT,
@@ -88,14 +83,12 @@ from ..core.state import (
     _HOST_LLM_TIMEOUT_REVIEW_SEC,
     _MANUAL_DIARY_ATTEMPT_SEC,
     _MANUAL_DIARY_TOTAL_SEC,
-    _PROACTIVE_PAUSE_ACTIONS,
     _REVIEW_DEFAULT_DAYS,
     _REVIEW_DEFAULT_SLOT,
     _REVIEW_DEFAULT_TURNS,
     _REVIEW_RETRY_BASE_SEC,
     _REVIEW_RETRY_MAX_SEC,
     _REVIEW_RETRY_REASONS,
-    _TONE_AFFECT_MIN_CONFIDENCE,
     _channel_route,
     _LanlanShard,
     _now_utc,
@@ -109,7 +102,6 @@ from ..services import host_llm as _host_llm
 from ..services.tone_slot import (
     _channel_mode,
     _exc_shape,
-    _parse_tone_result,
     _post_chat_completion,
     _resolve_tone_slot,
     _slot_dormancy_hint,
@@ -122,71 +114,18 @@ class SensesMixin:
     """语气感知/碎片/我的日记/个人日记邀请的主链路与配置开关。"""
 
     # ==========================================
-    # 语气感知（[emotion_sense]）：回复完成后异步分析互动情绪
+    # 最近一轮对话（碎片提取 / 日记成文的素材来源）
     #
-    # 两种模式：
-    # - 筛选（无情绪动作生效）：check_rate 概率抽查，互动情绪浓度超阈值
-    #   → 中性提醒"想记录此刻心情就调情绪工具/手记"，绝大多数闲聊直接跳过；
-    # - 校正（情绪动作生效中）：每轮都分析（量小），语气趋势窗口判定
-    #   偏暖/偏冷 → 提醒她把面板状态切回（根治"演和好忘调工具"）。
-    # 全程只递提醒、绝不自动切状态。分析发生在回复落盘之后，
-    # 对生成链路零延迟（宿主没有给插件拦生成的钩子，后置是唯一解）。
-    # 依赖宿主内部端点（recent_file / emotion.analysis / health；选了非默认
-    # 模型槽位时另读宿主本地 core_config.json 直连该槽端点），
-    # 任何一步失败都静默降级（一次性节流 warning），不影响主功能。
+    # 1.5.0 起语气感知随情绪系统停用（见 mood/tone_sense.py）；这里只留共用的
+    # recent 轮询与宿主 core_config 读取，实现在 services/recent_turns.py，
+    # 主类保留同名薄委托（tests 的实例级 monkeypatch 链路不变）。
     # ==========================================
-
-    # ---- 纯判定方法（配置读取/开关）已迁入 emotion_sense.py 的 EmotionSenseService
-    # （A5 服务化第 1 批）；以下保留同名薄委托（名称/签名/语义不变），整体替换
-    # p._emotion_sense_cfg 与实例级 monkeypatch 的链路经服务的延迟解析回调保持不变 ----
-
-    def _emotion_sense_enabled(self, shard: _LanlanShard | None = None) -> bool:
-        return self._emotion_sense._emotion_sense_enabled(shard)
-
-    def _tone_float_cfg(self, key: str, default: float) -> float:
-        return self._emotion_sense._tone_float_cfg(key, default)
-
-    def _tone_int_cfg(self, key: str, default: int) -> int:
-        return self._emotion_sense._tone_int_cfg(key, default)
-
-    # ---- 主链路（水位 diff/门控/判定推送）已迁入 emotion_sense.py（A5 第 3 批）；
-    # 以下保留同名薄委托（名称/签名/语义不变），shard 字段原地读写、tick 调用面
-    # 与判定时机不变；docstring 留主类作调用面文档，实现注释见服务侧 ----
 
     async def _poll_recent_turns(
         self, shard: _LanlanShard, *, lanlan: str, peek: bool = False, advance: bool = True
     ) -> tuple[str, str] | None:
-        """薄委托：emotion_sense._poll_recent_turns（逻辑与水位语义见该实现）。"""
-        return await self._emotion_sense._poll_recent_turns(shard, lanlan=lanlan, peek=peek, advance=advance)
-
-    # ---- HTTP 分析通道已迁入 emotion_sense.py（A5 第 2 批）；以下保留同名薄委托
-    # （名称/签名/语义不变），实例级 monkeypatch（tests 打 _proactive_http/_load_core_config
-    # /_post_chat_completion/_core_config_path 等）经服务的延迟解析回调依旧生效 ----
-
-    # CSRF token 缓存随服务持有；主类留 property 代理（tests 直读 p._csrf_token）
-    @property
-    def _csrf_token(self) -> str | None:
-        return self._emotion_sense._csrf_token
-
-    @_csrf_token.setter
-    def _csrf_token(self, value: str | None) -> None:
-        self._emotion_sense._csrf_token = value
-
-    async def _get_csrf_token(self) -> str | None:
-        """宿主 CSRF token = GET /health 的 instance_id（本机回环设计如此）；缓存复用。"""
-        return await self._emotion_sense._get_csrf_token()
-
-    async def _analyze_turn_tone(self, text: str, lanlan: str) -> tuple[str, float] | None:
-        """分析文本情绪，返回 (label, confidence)；失败/降级返回 None。
-
-        [emotion_sense].slot 为空或 "emotion"（默认）→ 走宿主 /api/emotion/analysis
-        （宿主情感模型槽）；选其他文本槽位 → 读宿主本地 core_config.json 解析
-        该槽位的 model/base_url/api_key 直连其端点（见 _analyze_turn_tone_direct）。
-        宿主未配模型时端点返回 200+error 字段——检测到即休眠（节流 warning），不当异常处理。
-        请求体只带 text、不带 lanlan_name：纯静默分析，不触发宿主把结果推给前端
-        改头像表情的副作用（本插件只收集情绪信号，不接管表情）。
-        """
-        return await self._emotion_sense._analyze_turn_tone(text, lanlan)
+        """薄委托：recent_turns._poll_recent_turns（逻辑与水位语义见该实现）。"""
+        return await self._recent_turns._poll_recent_turns(shard, lanlan=lanlan, peek=peek, advance=advance)
 
     # ---- 直连槽位解析：读宿主 core_config.json，把槽位配置翻译成 model/base_url/api_key ----
 
@@ -199,7 +138,7 @@ class SensesMixin:
 
     def _load_core_config(self) -> JsonObject:
         """读宿主 core_config.json（含明文 key），5 秒内存缓存；文件缺失/JSON 坏 → {}。"""
-        return self._emotion_sense._load_core_config()
+        return self._recent_turns._load_core_config()
 
     async def _aload_core_config(self) -> JsonObject:
         """async 路径专用对偶版：把可能发生的阻塞读盘丢回线程池。
@@ -230,14 +169,6 @@ class SensesMixin:
             base_url, api_key, model, prompt, timeout_sec=timeout_sec, logger=self.logger,
             raise_timeout=raise_timeout,
         )
-
-    def _parse_tone_result(self, raw: str) -> tuple[str, float] | None:
-        """解析直连模型的五分类 JSON 回复（容错与归一化逻辑在 tone_slot.py）。"""
-        return _parse_tone_result(raw)
-
-    async def _analyze_turn_tone_direct(self, text: str, slot: str) -> tuple[str, float] | None:
-        """直连所选槽位的端点做五分类分析；解析不出可用端点/请求失败/回复坏 → None 静默降级。"""
-        return await self._emotion_sense._analyze_turn_tone_direct(text, slot)
 
     # ==========================================
     # 模型通道传输层（1.3.2）：碎片提取 / 我的日记成文共用的"怎么发这次 prompt"
@@ -416,22 +347,6 @@ class SensesMixin:
         shard.cycle[_CYCLE_AGENT_BUDGET_LAST_TS] = time.time()
         await self._save_shard_cycle(lanlan, shard)
 
-    async def _gateway_tone_chat(self, text: str, lanlan: str) -> str | None:
-        shard = await self._ensure_shard(lanlan)
-        if self._agent_tier_gate(shard, _AGENT_TIER_SLOT, ignore_pace=True):
-            return None
-        # Tone shares the daily ceiling, but must not continually postpone the
-        # fragment channel's five-minute pacing window.
-        tier_budget_spend(shard.cycle, str(self._today_str()))
-        await self._save_shard_cycle(lanlan, shard)
-        from ..core.state import _TONE_DIRECT_PROMPT
-
-        return await self._model_gateway.chat(
-            "tone", _TONE_DIRECT_PROMPT + text,
-            timeout_sec=_HOST_LLM_TIMEOUT_FRAGMENT_SEC,
-            max_completion_tokens=160,
-        )
-
     # 超时与输出上限由调用点按通道给（碎片快、成文慢，见 state.py 的 _HOST_LLM_*），
     # 两条传输共用同一个数字：超时旋钮必须对用户说得出一个值，不能"看这次走哪条路"
     # ——README 与面板都按它承诺"点一下要让后台等多久"，两份数字必然漂移。
@@ -469,64 +384,6 @@ class SensesMixin:
             timeout_sec=timeout_sec,
             **({"raise_timeout": True} if raise_timeout else {}),
         )
-
-    # 已迁入 emotion_sense.py（A5 服务化第 1 批），同名薄委托
-    def _effective_tone_threshold(self, shard: _LanlanShard) -> float:
-        """筛选模式的置信度阈值 × 阶段灵敏度：潮汐期/回升期/活跃期阈值下移（更激进）。
-
-        这是"阶段×情绪"的机制层耦合形态：阶段不改触发概率，改筛选灵敏度。
-        """
-        return self._emotion_sense._effective_tone_threshold(shard)
-
-    def _feed_tone_affect(
-        self, shard: _LanlanShard, label: str, confidence: float, now: float | None = None,
-        weight: float = 1.0,
-    ) -> None:
-        """语气信号积分进连续心情（筛选/校正两种模式都喂；积分数学在 affect.py）。"""
-        signal = normalize_tone_signal(label, confidence)
-        if signal is None or signal[1] < _TONE_AFFECT_MIN_CONFIDENCE:
-            return
-        label, confidence = signal
-        _feed_tone_affect(
-            shard.mood, label, confidence, now=now,
-            arousal_baseline=self._affect_arousal_baseline(), weight=weight,
-        )
-        # 我的日记素材：她的语气分布（weight<1 的用户侧传导不计——评价看
-        # 的是"她的回复是什么语气"，不是用户的语气被如何传导）
-        if weight >= 1.0:
-            self._feed_review_tone(shard, label)
-            # 相处统计：当日语气分布（热力图悬停/月报语气主色），同口径只记主路径
-            self._feed_stats_tone(shard, label)
-
-    async def _save_tone_sense_state(self, lanlan: str, shard: _LanlanShard) -> Result[None]:
-        """语气感知收尾落盘（1.2.2 批次2）：mood 之外补刷 stats 与我的日记素材。
-
-        _feed_tone_affect 把当日语气分布喂进 stats 与 review 素材（纯内存），
-        过去"落盘随 mood 保存搭车"的说法是失真的——_save_shard_mood 只写 mood@
-        一个 key，这批增量实际要等下一条用户消息（whisper）或 shutdown 才被
-        冲刷。这里在语气分析收尾随 mood 一起即时补刷，消灭"内存有、盘上没有"
-        的窗口。stats/review 写失败仅留 warning（_store_write）：感知是后台
-        链路，不该变成会失败的入口；入口语义的 Err 传播见面板与情绪工具。
-        """
-        res = await self._save_shard_mood(lanlan, shard)
-        await self._save_shard_stats(lanlan, shard)
-        if self._review_enabled(shard) and (shard.review or shard.review_stats):
-            await self._save_review_material(lanlan, shard)
-        return res
-
-    async def _maybe_tone_sense(self, lanlan: str, shard: _LanlanShard) -> bool:
-        """语气感知主入口（tick 驱动，只对当前角色 shard）：门控链 → 分析 → 分模式判定。"""
-        return await self._emotion_sense._maybe_tone_sense(lanlan, shard)
-
-    def _tone_correction_check(self, lanlan: str, shard: _LanlanShard, label: str) -> bool:
-        """校正模式：label 入趋势窗口，攒满 window_turns 判定一次（多数派），判定后清空。"""
-        return self._emotion_sense._tone_correction_check(lanlan, shard, label)
-
-    def _tone_screen_check(
-        self, lanlan: str, shard: _LanlanShard, label: str, confidence: float
-    ) -> bool:
-        """筛选模式：互动情绪浓度超阈值（敏感期下移）→ 中性提醒，10 分钟节流。"""
-        return self._emotion_sense._tone_screen_check(lanlan, shard, label, confidence)
 
     # ==========================================
     # 时光日记·自动碎片（[fragments]，0.7.0）：小模型从用户消息里捕获
@@ -567,8 +424,8 @@ class SensesMixin:
         return max(_FRAGMENT_MIN_DAILY_LIMIT, min(_FRAGMENT_MAX_DAILY_LIMIT, raw))
 
     def _fragments_enabled(self, shard: _LanlanShard | None = None) -> bool:
-        """碎片捕获开关（1.2.7 起走能力中心）：总开关 ∧ 情绪引擎 ∧
-        [fragments].enabled ∧ 用户否决，依赖链在声明表里显式化。"""
+        """碎片捕获开关（1.2.7 起走能力中心）：总开关 ∧ [fragments].enabled ∧ 用户否决
+        （1.5.0 起情绪引擎停用，不再参与判定）。"""
         return self._cap_effective("fragments", shard=shard)
 
     async def _maybe_capture_fragments(self, lanlan: str, shard: _LanlanShard) -> bool:
@@ -686,11 +543,7 @@ class SensesMixin:
         # 判"更新了某条"则新增并把旧条切到 superseded（旧条留在时间线上可追溯，只是不再
         # 当作现行事实被检索出来）。编号越界一律按 new 处理——宁可多记一条重复，也不能
         # 因为模型回了一个坏编号就把一条正确记忆标成失效。
-        record = fragment_record(
-            _now_utc().isoformat(timespec="microseconds"),
-            self._last_phase_name(shard),
-            parsed,
-        )
+        record = fragment_record(_now_utc().isoformat(timespec="microseconds"), parsed)
         record["memory"] = new_metadata(
             parsed, record["ts"], user_text=user_text, local_now=_now_utc().astimezone(self._stats_tz()),
         )
@@ -714,7 +567,6 @@ class SensesMixin:
             "fragment captured: lanlan={} kind={} quote_len={}", lanlan, record["kind"],
             len(str(record.get("quote") or "")),
         )
-        await self._maybe_fragment_fight_nudge(lanlan, shard, record, now)
         return True
 
     async def _maybe_maintain_memories(self, lanlan: str, shard: _LanlanShard) -> bool:
@@ -805,8 +657,6 @@ class SensesMixin:
     ) -> None:
         # Only offer a question during a related conversation, never an idle
         # proactive message or an invitation to forgive a hurtful event.
-        if shard.mood.is_active() and shard.mood.action in _PROACTIVE_PAUSE_ACTIONS:
-            return
         candidate = clarification_candidate(shard.diary, user_text, now)
         if candidate is None or await self._resolve_current_lanlan() != lanlan:
             return
@@ -846,44 +696,6 @@ class SensesMixin:
             metadata={"message_type": f"{self.plugin_id}.memory_clarification"},
         )
 
-    async def _maybe_fragment_fight_nudge(
-        self, lanlan: str, shard: _LanlanShard, record: JsonObject, now: float
-    ) -> None:
-        """吵架轻语：重度负面动作生效中又捕获到"过激/厌恶"类碎片时，
-        低频提醒一句"你记得吗"（附一条相关的旧碎片作佐证）——她可以忽略，
-        用不用、怎么用仍由她自己决定。"""
-        if memory_state(record) != "active":
-            return
-        action = shard.mood.action if shard.mood.is_active() else ""
-        if not should_nudge_fight(record, action, _PROACTIVE_PAUSE_ACTIONS):
-            return
-        gap_min = self._fragments_float_cfg("nudge_gap_minutes", _FRAGMENT_DEFAULT_NUDGE_GAP_MIN)
-        if now - shard.last_fragment_nudge_ts < max(60.0, gap_min * 60):
-            return
-        related = recall_fragments(shard.diary, kind=str(record["kind"]), limit=2)
-        related_hint = ""
-        for item in related:
-            if item is record:
-                continue
-            related_hint = f"之前还记过一笔：「{item.get('quote')}」。"
-            break
-        shard.last_fragment_nudge_ts = now
-        self.push_message(
-            visibility=[],
-            ai_behavior="read",
-            parts=[{"type": "text", "text": (
-                f"（时光日记提醒）你刚刚在心里记下了一笔：他说「{record.get('quote')}」"
-                f"（{record.get('note') or '此刻的事'}）。{related_hint}"
-                "如果这笔账你还放在心上，可以调用 mood_recall_fragments 翻翻这本日记，"
-                "再用你自己的方式让他知道。想翻篇的话，忽略就好。"
-            )}],
-            source=self.plugin_id,
-            target_lanlan=lanlan,
-            coalesce_key=f"{self.plugin_id}.fragment_nudge",
-            metadata={"message_type": f"{self.plugin_id}.fragment_nudge", "kind": record["kind"]},
-        )
-        self.logger.info("fragment fight nudge pushed for {} (kind={})", lanlan, record["kind"])
-
     # ==========================================
     # 我的日记（[review]，0.8.0）：关于主人的互动评价
     #
@@ -896,8 +708,8 @@ class SensesMixin:
     # ==========================================
 
     def _review_enabled(self, shard: _LanlanShard | None = None) -> bool:
-        """我的日记开关（1.2.7 起走能力中心）：总开关 ∧ 情绪引擎（素材来自
-        语气感知/碎片等情绪链路）∧ [review].enabled ∧ 用户否决。"""
+        """我的日记开关（1.2.7 起走能力中心）：总开关 ∧ [review].enabled ∧ 用户否决
+        （1.5.0 起情绪引擎停用，不再参与判定）。"""
         return self._cap_effective("review", shard=shard)
 
     def _review_int_cfg(self, key: str, default: int) -> int:
@@ -920,8 +732,8 @@ class SensesMixin:
         """
         if not self._review_enabled(shard):
             return
-        valence = self._current_affect(shard)[0] if shard.mood.affect_updated_at else None
-        shard.review_stats = record_turn(shard.review_stats, valence=valence)
+        # 1.5.0 起情绪系统停用：不再采样连续心情（valence=None 时只计轮数）
+        shard.review_stats = record_turn(shard.review_stats, valence=None)
 
     def _feed_review_tone(self, shard: _LanlanShard, label: str) -> None:
         """记一次语气分析结果（她的回复被分析出 label 时）。纯内存累加，
@@ -1103,7 +915,7 @@ class SensesMixin:
             previous = list(shard.journal)
             shard.journal, _page, _tail, evicted = journal_write(
                 shard.journal, document["text"], True,
-                affect=self._current_affect(shard)[0], title=document.get("title") or "",
+                title=document.get("title") or "",
             )
             result = await self._save_shard_journal(lanlan, shard)
             if isinstance(result, Err):

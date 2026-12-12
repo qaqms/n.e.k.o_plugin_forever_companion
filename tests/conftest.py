@@ -6,7 +6,7 @@
 1. 往 ``sys.modules`` 注入最小可用的 ``plugin.sdk.plugin`` 桩
    （装饰器原样返回函数/类，``tr()`` 返回默认文案）；
 2. 用 importlib 把插件根目录的 ``__init__.py`` 注册为包 ``forever_companion``，
-   使 ``from .cycle import ...`` 相对导入正常工作。
+   使 ``from .core.clock import ...`` 等相对导入正常工作。
 
 测试侧通过 ``make_plugin`` / ``tm`` fixture 拿到挂好假 store/config/总线的
 插件实例与插件模块，不依赖宿主仓库即可跑状态机测试。
@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # 注意：不能把插件根目录插进 sys.path —— 根目录自带 __init__.py，
 # pytest 会把它当包并试图导入该 __init__.py（触发无父包的相对导入错误）。
-# 纯模块 cycle.py 的测试导入由 test_cycle.py 自行管理。
 
 
 def _pre_register_parent_packages() -> None:
@@ -327,21 +326,7 @@ def make_plugin(tide_section=None, store_initial=None, mood_section=None, http=N
 
 DEFAULT_TIDE = {
     "enabled": True,
-    "anchor_date": "2026-08-01",
-    "cycle_length": 28,
-    "period_length": 5,
-    "ovulation_day": 14,
-    "ovulation_window": 3,
     "timezone": "Asia/Shanghai",
-    "phases": {
-        "menstrual": {
-            "prompt": "容易疲倦。",
-            "mood_note": "这个阶段情绪更敏感。",
-        },
-        "follicular": {"prompt": "状态回血。"},
-        "ovulatory": {"prompt": "电量满格。"},
-        "luteal": {"prompt": "一切如常。"},
-    },
 }
 
 

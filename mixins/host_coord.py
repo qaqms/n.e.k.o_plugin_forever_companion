@@ -8,6 +8,7 @@ ForeverCompanionPlugin——SDK 的 entry 发现遍历 type(self)，与定义文
 关总开关即完全静默），绝不触碰用户的任何子开关/间隔配置。
 多角色后是引用计数：paused_by = 有生效情绪的角色集，非空暂停、
 空则恢复；原值水位 prev 存 proactive_state（不再放 _MoodState）。
+1.5.0 起情绪系统停用，paused_by 恒为空：只保留把旧版借走的开关还回去的恢复路径。
 优先经 proactive_controller（官方协调入口），它未运行时直连宿主
 HTTP API（proactive_controller 内部调用的同一批端点）。
 """
@@ -21,7 +22,6 @@ from typing import Any
 
 from plugin.sdk.plugin import Err, Ok, Result
 
-from ..core.state import _PROACTIVE_PAUSE_ACTIONS as _PROACTIVE_PAUSE_ACTIONS
 from ..core.state import _snapshot_proactive
 from ..services import locks
 
@@ -292,6 +292,43 @@ class HostCoordMixin:
                 self.logger.debug("proactive master unreadable during re-assert")
         finally:
             self._proactive_lock.release()
+
+    async def _supervise_once(self) -> None:
+        """统一监督步骤（幂等），遍历所有已载入 shard。
+
+        必须同步 await：插件子进程对每次操作使用临时事件循环
+        （host.py: asyncio.run per op），后台任务/常驻循环在操作结束后
+        随循环一起销毁。因此监督由每个入口调用驱动——面板轮询、
+        模型工具调用、入口触发都会推进。不受总开关拦截：旧版借走的
+        主动搭话开关任何状态下都要能还回去。
+        驱动源：SDK 定时器（每 10s）+ 各入口调用。非阻塞线程锁串行化。
+
+        1.5.0 起情绪系统停用（见 ``mood/``），这里只剩：不可信载入的自愈、
+        个人日记邀请、主动搭话开关对账（不再有角色触发暂停，所以只会走恢复分支，
+        把升级前被情绪动作借走的开关还给用户）。
+        """
+        if self._shutting_down:
+            return  # 停止中：开关已还给用户，不能再被这一趟改动
+        if not self._state_trusted and not self._retrusting and self._store_ready:
+            await self._retrust_state()
+        if not self._supervise_lock.acquire(blocking=False):
+            return
+        try:
+            for lanlan, shard in list(self._shards.items()):
+                if not shard.loaded:
+                    continue
+                await self._maybe_journal_invite(lanlan, shard)
+            await self._maybe_sync_proactive_pause()
+            if self._proactive_state.get("prev") is not None:
+                await self._reassert_proactive_off()
+        except Exception as exc:  # noqa: BLE001 - 监督失败不拖垮宿主入口
+            self.logger.warning("supervise pass failed: {}", exc)
+        finally:
+            self._supervise_lock.release()
+
+    def _mood_active_lanlans(self) -> list[str]:
+        """需要暂停主动搭话的角色集。情绪系统停用后恒为空（接回时由 mood/ 覆盖）。"""
+        return []
 
     async def _maybe_sync_proactive_pause(self) -> Result | None:
         """引用计数同步（同步 await，见 _supervise_once 注释）。

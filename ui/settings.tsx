@@ -1,12 +1,11 @@
-// 设置卡合集：六张设置卡同住一个模块。宿主对面板运行时依赖限 32 个文件 / 512 KiB
+// 设置卡合集：三张设置卡同住一个模块（1.5.0 起周期/情绪/语气三张卡随功能移除或停用下架）。宿主对面板运行时依赖限 32 个文件 / 512 KiB
 // （tests/test_ui_dependency_budget.py 守着），小卡片合并以腾出文件名额。
-import { Button, Card, Field, Grid, NumberInput } from "@neko/plugin-ui"
+import { Card, Field, Grid, NumberInput } from "@neko/plugin-ui"
 import { TmSelect, TmSwitch } from "./tmswitch"
-import type { AgentTierUsage, ChannelStatusItem, FormValues, Mood, MoodEvent, Settings, TFunc, ToneSlotOption } from "./types"
-import { arousalColor, arousalScore, moodDotColor, moodWordOf, stripEmoji, valenceBarColor, valenceScore } from "./utils"
+import type { AgentTierUsage, ChannelStatusItem, FormValues, TFunc, ToneSlotOption } from "./types"
 
 // 宿主链接器的导出扫描不懂 JSX（`</tag>` 里的 `/` 会被当成正则起点），扫过第一段 JSX
-// 之后的 export 都可能漏采、整面白屏（见 ui/capintro.tsx 签名纪律）。故六个导出只做
+// 之后的 export 都可能漏采、整面白屏（见 ui/capintro.tsx 签名纪律）。故导出只做
 // 单行转发、集中在 JSX 之前，卡片本体（render*）与辅助函数一律排在后面。
 
 // 通道模式：与 core/state.py 的 _CHANNEL_MODE_* 一字不差
@@ -14,33 +13,7 @@ const MODE_HOST = "host"
 const MODE_CUSTOM = "custom"
 const MODE_GATEWAY = "gateway"
 
-type CycleSettingsCardProps = {
-  t: TFunc
-  settings: Settings
-  form: FormValues
-  updateForm: (patch: Partial<FormValues>) => void
-  lanlan?: string
-}
-
 type InjectSettingsCardProps = {
-  t: TFunc
-  form: FormValues
-  updateForm: (patch: Partial<FormValues>) => void
-}
-
-type MoodSettingsCardProps = {
-  key?: string
-  t: TFunc
-  form: FormValues
-  updateForm: (patch: Partial<FormValues>) => void
-  mood: Mood
-  enabled: boolean
-  canEnd: boolean
-  ending: boolean
-  onEnd: () => void
-}
-
-type EmotionSenseSettingsCardProps = {
   t: TFunc
   form: FormValues
   updateForm: (patch: Partial<FormValues>) => void
@@ -51,7 +24,7 @@ type ChannelSettingsCardProps = {
   form: FormValues
   updateForm: (patch: Partial<FormValues>) => void
   toneSlotOptions?: ToneSlotOption[]
-  channelStatus?: { tone?: ChannelStatusItem; fragments?: ChannelStatusItem; review?: ChannelStatusItem }
+  channelStatus?: { fragments?: ChannelStatusItem; review?: ChannelStatusItem }
   agentUsage?: AgentTierUsage
 }
 
@@ -62,65 +35,11 @@ type DiarySettingsCardProps = {
 }
 
 // 对外导出：只做转发、不含 JSX，必须排在文件里第一段 JSX 之前
-export function CycleSettingsCard(props: CycleSettingsCardProps) { return renderCycleSettings(props) }
 export function InjectSettingsCard(props: InjectSettingsCardProps) { return renderInjectSettings(props) }
-export function MoodSettingsCard(props: MoodSettingsCardProps) { return renderMoodSettings(props) }
-export function EmotionSenseSettingsCard(props: EmotionSenseSettingsCardProps) { return renderEmotionSenseSettings(props) }
 export function ChannelSettingsCard(props: ChannelSettingsCardProps) { return renderChannelSettings(props) }
 export function DiarySettingsCard(props: DiarySettingsCardProps) { return renderDiarySettings(props) }
 
-// 设置 · 她的周期（每角色）：自动演算开关 + 周期参数
-function renderCycleSettings(props: CycleSettingsCardProps) {
-  const { t, settings, form, updateForm, lanlan } = props
-
-  return (
-    <Card title={t("panel.settings.sectionCycle", { defaultValue: "周期设置" })}>
-      {lanlan ? (
-        <div className="tm-derived">
-          {t("panel.settings.sectionCycleHint", { defaultValue: "仅作用于当前查看的角色" })}：{lanlan}
-        </div>
-      ) : null}
-      <TmSwitch
-        checked={form.auto_derive}
-        label={t("panel.settings.autoDerive", { defaultValue: "自动计算阶段参数" })}
-        onChange={(value: boolean) => updateForm({ auto_derive: value })}
-      />
-      {form.auto_derive ? (
-        <div className="tm-derived">
-          {t("panel.settings.derivedResult", { defaultValue: "计算结果" })}：
-          {t("panel.settings.tideNDays", { n: String(settings.period_length ?? 5), defaultValue: "潮汐期 {n} 天" })}
-          {" · "}
-          {t("panel.settings.activeDayN", { n: String(settings.ovulation_day ?? 14), defaultValue: "活跃日 第 {n} 天" })}
-          {" · "}
-          {t("panel.settings.activeWindowN", { n: String(settings.ovulation_window ?? 3), defaultValue: "活跃窗口 ±{n} 天" })}
-        </div>
-      ) : null}
-      <Grid cols={2}>
-        <Field className="tm-reserve-help" label={t("panel.settings.cycleLength", { defaultValue: "周期长度（天）" })}>
-          <NumberInput value={form.cycle_length} min={10} max={90} step={1} onChange={(v: number | string) => updateForm({ cycle_length: typeof v === "number" ? v : 28 })} />
-        </Field>
-        {form.auto_derive ? null : (
-          <Field className="tm-reserve-help" label={t("panel.settings.periodLength", { defaultValue: "潮汐期长度（天）" })}>
-            <NumberInput value={form.period_length} min={1} max={14} step={1} onChange={(v: number | string) => updateForm({ period_length: typeof v === "number" ? v : 5 })} />
-          </Field>
-        )}
-        {form.auto_derive ? null : (
-          <Field className="tm-reserve-help" label={t("panel.settings.ovulationDay", { defaultValue: "活跃日（周期第几天）" })}>
-            <NumberInput value={form.ovulation_day} min={2} max={89} step={1} onChange={(v: number | string) => updateForm({ ovulation_day: typeof v === "number" ? v : 14 })} />
-          </Field>
-        )}
-        {form.auto_derive ? null : (
-          <Field className="tm-reserve-help" label={t("panel.settings.ovulationWindow", { defaultValue: "活跃窗口半径（天）" })}>
-            <NumberInput value={form.ovulation_window} min={1} max={5} step={1} onChange={(v: number | string) => updateForm({ ovulation_window: typeof v === "number" ? v : 3 })} />
-          </Field>
-        )}
-      </Grid>
-    </Card>
-  )
-}
-
-// 设置 · 状态注入（全局）：身体状态以何种频率/方式进入对话上下文。
-// 时区在「设置」页；这张卡只管注入行为。周期参数（角色独立）在「周期」页的她周期卡。
+// 设置 · 状态提示（全局）：活动感知以何种频率/方式进入对话上下文（1.5.0 起只剩活动感知）。
 function renderInjectSettings(props: InjectSettingsCardProps) {
   const { t, form, updateForm } = props
 
@@ -146,93 +65,6 @@ function renderInjectSettings(props: InjectSettingsCardProps) {
           </Field>
         ) : null}
       </Grid>
-      <TmSwitch
-        checked={form.phase_openers}
-        label={t("panel.settings.phaseOpeners", { defaultValue: "阶段问候（阶段变化时提示一次）" })}
-        onChange={(value: boolean) => updateForm({ phase_openers: value })}
-      />
-    </Card>
-  )
-}
-
-// 情绪页：只读选择与事件记录；参数仍通过页面保存入口提交。
-function renderMoodSettings(props: MoodSettingsCardProps) {
-  const { t, form, updateForm } = props
-
-  return (
-    <>
-    <MoodExperience {...props} />
-    <Card title={t("panel.settings.sectionMood", { defaultValue: "情绪系统" })}>
-      <div className="tm-derived">
-        {t("panel.settings.sectionGlobalHint", { defaultValue: "以下设置对所有角色生效" })}
-      </div>
-      <TmSwitch
-        checked={form.mood_enabled}
-        label={t("panel.settings.moodEnabled", { defaultValue: "启用情绪系统（实验性）" })}
-        onChange={(value: boolean) => updateForm({ mood_enabled: value })}
-      />
-      {form.mood_enabled ? (
-        <Field className="tm-reserve-help" label={t("panel.settings.actionMinutes", { defaultValue: "限时情绪动作默认时长（分钟）" })}>
-          <NumberInput value={form.default_action_minutes} min={1} max={720} step={1} onChange={(v: number | string) => updateForm({ default_action_minutes: typeof v === "number" ? v : 20 })} />
-        </Field>
-      ) : null}
-    </Card>
-    </>
-  )
-}
-
-// 设置 · 语气感知（全局）：回复后异步分析互动情绪，只提醒不自动改状态。
-// 槽位选择在「模型通道」卡；这张卡只管行为（启用/分析间隔/抽查频率/阶段灵敏度）。
-function renderEmotionSenseSettings(props: EmotionSenseSettingsCardProps) {
-  const { t, form, updateForm } = props
-
-  const toneCheckRates = [
-    { value: "1", label: t("panel.settings.toneCheckRateEvery", { defaultValue: "每轮" }) },
-    { value: "0.5", label: t("panel.settings.toneCheckRateHalf", { defaultValue: "约一半" }) },
-    { value: "0.25", label: t("panel.settings.toneCheckRateRare", { defaultValue: "偶尔" }) },
-    { value: "0", label: t("panel.settings.toneCheckRateOff", { defaultValue: "关闭检查" }) },
-  ]
-  const toneSensitivities = [
-    { value: "0.1", label: t("panel.settings.toneSensitivityGentle", { defaultValue: "温和" }) },
-    { value: "0.15", label: t("panel.settings.toneSensitivityModerate", { defaultValue: "适中" }) },
-    { value: "0.25", label: t("panel.settings.toneSensitivitySensitive", { defaultValue: "敏感" }) },
-  ]
-
-  return (
-    <Card title={t("panel.settings.emotionSense", { defaultValue: "语气感知" })}>
-      <div className="tm-derived">
-        {t("panel.settings.sectionGlobalHint", { defaultValue: "以下设置对所有角色生效" })}
-      </div>
-      <TmSwitch
-        checked={form.emotion_sense_enabled}
-        label={t("panel.settings.emotionSenseEnabled", { defaultValue: "启用语气感知" })}
-        onChange={(value: boolean) => updateForm({ emotion_sense_enabled: value })}
-      />
-      {form.emotion_sense_enabled ? (
-        <>
-          <div className="tm-derived">
-            {t("panel.settings.emotionSenseHint", { defaultValue: "回复完成后在后台分析，只发送提醒，不自动改变情绪状态" })}
-          </div>
-          <Grid cols={2}>
-            <Field className="tm-reserve-help" label={t("panel.settings.toneMinIntervalSec", { defaultValue: "分析间隔（秒）" })}>
-              <NumberInput value={form.tone_min_interval_sec} min={10} max={3600} step={1} onChange={(v: number | string) => updateForm({ tone_min_interval_sec: typeof v === "number" ? v : 20 })} />
-            </Field>
-            <Field className="tm-reserve-help" label={t("panel.settings.toneCheckRate", { defaultValue: "语气检查频率" })}>
-              <TmSelect label={t("panel.settings.toneCheckRate", { defaultValue: "语气检查频率" })} value={String(form.tone_check_rate)} options={toneCheckRates} onChange={(v: string) => updateForm({ tone_check_rate: Number(v) })} />
-            </Field>
-            {form.tone_phase_sensitivity_enabled ? (
-              <Field className="tm-reserve-help" label={t("panel.settings.tonePhaseSensitivity", { defaultValue: "灵敏度调整幅度" })}>
-                <TmSelect label={t("panel.settings.tonePhaseSensitivity", { defaultValue: "灵敏度调整幅度" })} value={String(form.tone_phase_sensitivity)} options={toneSensitivities} onChange={(v: string) => updateForm({ tone_phase_sensitivity: Number(v) })} />
-              </Field>
-            ) : null}
-          </Grid>
-          <TmSwitch
-            checked={form.tone_phase_sensitivity_enabled}
-            label={t("panel.settings.tonePhaseSensitivityEnabled", { defaultValue: "随阶段调整语气灵敏度" })}
-            onChange={(value: boolean) => updateForm({ tone_phase_sensitivity_enabled: value })}
-          />
-        </>
-      ) : null}
     </Card>
   )
 }
@@ -258,7 +90,7 @@ function renderChannelSettings(props: ChannelSettingsCardProps) {
     }
   })
   // 碎片/成文的下拉不给空串与 emotion：空串档是"跟随宿主情感端点"（五分类专用，
-  // 对这两条要自定义 prompt 的通道无意义），emotion 槽只由语气分析那张卡暴露
+  // 对这两条要自定义 prompt 的通道无意义）
   if (!allSlots.some(opt => opt.value === MODE_GATEWAY)) allSlots.push({
     value: MODE_GATEWAY, label: t("panel.settings.gateway", { defaultValue: "插件模型 API" }),
   })
@@ -270,7 +102,6 @@ function renderChannelSettings(props: ChannelSettingsCardProps) {
   ]
 
   const cs = props.channelStatus || {}
-  const toneCh = cs.tone
   const fragCh = cs.fragments
   const reviewCh = cs.review
 
@@ -279,23 +110,6 @@ function renderChannelSettings(props: ChannelSettingsCardProps) {
       <div className="tm-derived">
         {t("panel.settings.sectionGlobalHint", { defaultValue: "以下设置对所有角色生效" })}
       </div>
-
-      {/* 语气分析：默认跟随宿主情感模型（经宿主端点调用） */}
-      <ChannelRow
-        t={t}
-        label={t("panel.settings.channelTone", { defaultValue: "语气分析" })}
-        hint={form.tone_slot === MODE_GATEWAY ? channelHint(t, MODE_GATEWAY) : t("panel.settings.channelToneHint", { defaultValue: "默认通过宿主调用情感模型；选择其他槽位时改为直连。互动文本可能发送给配置的模型服务。" })}
-        light={channelLight(t, toneCh, form.emotion_sense_enabled)}
-      >
-        <TmSelect
-          label={t("panel.settings.channelTone", { defaultValue: "语气分析" })}
-          value={form.tone_slot}
-          options={allSlots}
-          onChange={(v: string) => updateForm({ tone_slot: v })}
-        />
-      </ChannelRow>
-
-      <div className="tm-channel-divider" />
 
       {/* 碎片提取：默认复用宿主管线，可切自定义直连 */}
       <ChannelRow
@@ -369,7 +183,7 @@ function renderChannelSettings(props: ChannelSettingsCardProps) {
 }
 
 // 设置 · 日记功能行为（全局）：碎片捕获与我的日记的开关/门槛（放在日记页，
-// 与浏览同页）。槽位选择统一在「情绪」页的模型通道卡。
+// 与浏览同页）。槽位选择统一在「设置」页的模型通道卡。
 function renderDiarySettings(props: DiarySettingsCardProps) {
   const { t, form, updateForm } = props
 
@@ -457,137 +271,6 @@ function renderDiarySettings(props: DiarySettingsCardProps) {
 
 // ---- 内部辅助 ----
 
-function MoodExperience(props: {
-  t: TFunc; mood: Mood; enabled: boolean; canEnd: boolean; ending: boolean
-  onEnd: () => void
-}) {
-  const { t, mood, enabled, canEnd, ending, onEnd } = props
-  const systemOn = enabled && mood.system_enabled !== false
-  const active = systemOn && !!mood.active
-  const events = Array.isArray(mood.history) ? mood.history : []
-  const recent = events.slice(0, 5)
-  const earlier = events.slice(5)
-  const v = Math.max(-1, Math.min(1, Number(mood.affect?.valence) || 0))
-  const a = Math.max(0, Math.min(1, Number(mood.affect?.arousal) || 0))
-  const label = active ? actionName(mood.action || "", t) : t("panel.mood.noChoice", { defaultValue: "暂无生效的工具选择" })
-  const word = systemOn ? t(moodWordOf(v, a), { defaultValue: "平静" }) : "—"
-  const remaining = active && mood.expires_at
-    ? t("panel.mood.recordUntil", { time: eventTime(mood.expires_at), defaultValue: "记录有效至 {time}" }) : ""
-  return (
-    <>
-      <Card title={t("panel.mood.currentChoice", { defaultValue: "当前选择" })}>
-        <div className="tm-mood-current" aria-live="polite">
-          <div className="tm-mood-choice">
-            <span className={active ? "tm-mood-choice-dot tm-mood-choice-dot-active" : "tm-mood-choice-dot"} />
-            <strong>{systemOn ? label : t("panel.off", { defaultValue: "已关闭" })}</strong>
-            {active ? <span className="tm-mood-source">{sourceName(mood.origin || "", t)}</span> : null}
-          </div>
-          {remaining ? <div className="tm-derived">{remaining}</div> : null}
-        </div>
-        {active && mood.reason ? (
-          <details className="tm-mood-reason">
-            <summary>{t("panel.mood.recordedReason", { defaultValue: "记录的原因" })}</summary>
-            <p>{mood.reason}</p>
-          </details>
-        ) : null}
-        <div className="tm-mood-observation">
-          <div className="tm-mood-observation-title">
-            <span>{t("panel.mood.observation", { defaultValue: "心情观察" })}</span>
-            <span style={{ color: moodDotColor(systemOn ? v : 0) }}>{word}</span>
-          </div>
-          <div className="tm-mood-observation-bars">
-            <ObservationBar label={t("panel.mood.gauge.valence", { defaultValue: "愉悦度" })}
-              score={systemOn ? valenceScore(v) : null} color={valenceBarColor(v)} />
-            <ObservationBar label={t("panel.mood.gauge.arousal", { defaultValue: "活跃度" })}
-              score={systemOn ? arousalScore(a) : null} color={arousalColor(a)} />
-          </div>
-        </div>
-        {active && canEnd ? (
-          <div className="tm-mood-actions">
-            <Button disabled={ending} onClick={onEnd}>{t("actions.liftMood.label", { defaultValue: "结束当前状态" })}</Button>
-          </div>
-        ) : null}
-      </Card>
-      <Card title={t("panel.mood.historyTitle", { defaultValue: "最近变化" })}>
-        {events.length ? (
-          <>
-            <ol className="tm-mood-history">
-              {recent.map((event, i) => <EventRow key={`${event.ts}:${i}`} event={event} t={t} />)}
-            </ol>
-            {earlier.length ? (
-              <details className="tm-mood-earlier">
-                <summary>{t("panel.mood.historyMore", { n: earlier.length, defaultValue: "更早的记录 · {n} 条" })}</summary>
-                <ol className="tm-mood-history">
-                  {earlier.map((event, i) => <EventRow key={`${event.ts}:${i}`} event={event} t={t} />)}
-                </ol>
-              </details>
-            ) : null}
-          </>
-        ) : <div className="tm-derived tm-mood-empty">{t("panel.mood.historyEmpty", { defaultValue: "还没有情绪工具变化记录" })}</div>}
-      </Card>
-    </>
-  )
-}
-
-function ObservationBar(props: { label: string; score: number | null; color: string }) {
-  return (
-    <div className="tm-mood-observation-bar">
-      <span>{props.label}</span>
-      <div className="tm-mood-observation-track" aria-hidden="true">
-        <div style={{ width: `${props.score === null ? 0 : props.score}%`, background: props.color }} />
-      </div>
-      <span className="tm-mood-observation-value">{props.score === null ? "—" : props.score}</span>
-    </div>
-  )
-}
-
-function EventRow(props: { key?: string; event: MoodEvent; t: TFunc }) {
-  const { event, t } = props
-  const action = actionName(event.action, t)
-  const title = event.kind === "switch"
-    ? t("panel.mood.eventSwitch", { previous: actionName(event.previous_action || "", t), action, defaultValue: "{previous} → {action}" })
-    : event.kind === "release"
-      ? t("panel.mood.eventRelease", { action, defaultValue: "结束了「{action}」" })
-      : event.kind === "expire"
-        ? t("panel.mood.eventExpire", { action, defaultValue: "「{action}」记录到期" })
-        : t("panel.mood.eventChoose", { action, defaultValue: "选择了「{action}」" })
-  return (
-    <li className="tm-mood-event">
-      <time>{eventTime(event.ts)}</time>
-      <div className="tm-mood-event-body">
-        <div>{title}</div>
-        <span className="tm-mood-source">{sourceName(event.origin, t)}</span>
-        {event.reason ? (
-          <details className="tm-mood-reason">
-            <summary>{t("panel.mood.recordedReason", { defaultValue: "记录的原因" })}</summary>
-            <p>{event.reason}</p>
-          </details>
-        ) : null}
-      </div>
-    </li>
-  )
-}
-
-function sourceName(origin: string, t: TFunc): string {
-  if (origin === "self") return t("panel.mood.sourceSelf", { defaultValue: "角色自主选择" })
-  if (origin === "user") return t("panel.mood.sourceUser", { defaultValue: "用户明确要求" })
-  if (origin === "timer") return t("panel.mood.sourceTimer", { defaultValue: "记录到期" })
-  return t("panel.mood.sourceUnknown", { defaultValue: "来源未记录" })
-}
-
-function actionName(action: string, t: TFunc): string {
-  return stripEmoji(t(`mood.${action}`, { defaultValue: action }))
-}
-
-function eventTime(ts: number): string {
-  const date = new Date(ts * 1000)
-  if (!Number.isFinite(date.getTime())) return "—"
-  return date.toLocaleString(undefined, {
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
-  })
-}
-
-// 通道说明文案：两种模式的代价/收益不同，说清各自那一句
 function channelHint(t: TFunc, mode: string | undefined): string {
   if (mode === MODE_GATEWAY) return t("panel.settings.gatewayHint", { defaultValue: "在宿主插件详情中绑定对应模型用途。不自动改用其他通道；计入本插件每日上限，片段调用间隔至少 300 秒。" })
   return (mode || MODE_HOST) === MODE_CUSTOM

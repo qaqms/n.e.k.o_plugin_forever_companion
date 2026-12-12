@@ -3,14 +3,13 @@
 设计契约（与 core/capabilities.py 的声明层配套）：
 
 - **唯一判定入口** ``_cap_effective(cap_id, lanlan/shard)``：所有功能闸
-  （``_mood_enabled`` / ``_fragments_enabled`` / ``_review_enabled`` /
-  ``_journal_enabled`` / ``_emotion_sense_enabled`` 及注入点）收编至此，
-  散点 if 不再各自为政；判定 = 总开关(root) → 用户否决(caps@*) →
-  配置默认(既有 [mood]/[fragments]/… 段) → 依赖链，四道闸一次算清。
+  （``_fragments_enabled`` / ``_review_enabled`` / ``_journal_enabled`` 及注入点）
+  收编至此，散点 if 不再各自为政；判定 = 依赖链 → 总开关(root) → 用户否决(caps@*) →
+  配置默认(既有 [fragments]/[journal]/… 段)，一次算清（1.5.0 起声明表无依赖）。
 - **否决式覆盖层**：面板「功能管理」只往 ``caps@<角色>`` / ``caps@*`` 写
   "关"，开 = 移除条目回落配置默认；plugin.toml 各段照旧作默认值，
   旧设置页开关（写 settings 覆盖层）与本层互不覆写、天然合流。
-- **按角色独立**：否决集按角色分片（与周期/情绪/日记同一套 fail-closed
+- **按角色独立**：否决集按角色分片（与总开关/日记同一套 fail-closed
   纪律），``caps@*`` 为全局份、对所有角色生效；面板开关作用于宿主当前角色。
 - **工具显隐（高级选项 ``[capabilities].hide_disabled_tools``）**：
   默认温和模式——关闭的能力其 @llm_tool 仍在位、调用被拒（既有语义不变）；

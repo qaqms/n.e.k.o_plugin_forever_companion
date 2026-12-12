@@ -62,7 +62,8 @@ def test_reset_clears_all_records_queues_and_survives_restart(plugin_factory_ful
     assert shard.journal_write_result is shard.review_write_result is None
     assert shard.review_stats["turns"] == 0
     assert shard.stats == {"backfilled": True}
-    assert shard.cycle["advance_days"] == 0 and "enabled" not in shard.cycle
+    # 开关回落默认、待写邀请水位清掉；1.4.8 遗留的周期字段 1.5.0 不再读取，原样保留
+    assert "enabled" not in shard.cycle and "last_journal_invite_ts" not in shard.cycle
     assert shard.cycle["anchor_date"] == "2026-08-01" and shard.cycle["params"] == {"cycle_length": 30}
     for key in ("settings", "caps@Alice", "panel_appearance", "gallery_video_file/local", "cycle@Other", "diary@Other"):
         assert plugin.store.data[key] == before[key]

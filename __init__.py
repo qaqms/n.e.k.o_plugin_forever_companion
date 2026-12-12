@@ -10,28 +10,27 @@
 记录 payload 带 ``lanlan`` 字段标明归属角色；平台不会主动向插件派发聊天事件，
 watcher 订阅机制只支持 messages/events/lifecycle 总线，memory 总线不可订阅，
 故轮询是插件侧唯一可行通道）。0.5.0 起采用 per-lanlan 状态分片：每个角色有独立的
-开关/锚点/快进天数/周期参数/情绪状态/心情手记（Store key ``cycle@<角色>``/
-``mood@<角色>``/``diary@<角色>``，角色名原文进 key、不做 normalize），
-注入策略、阶段提示词文案、时区等仍为全局配置（Store key ``settings`` 覆盖层）。
-检测到归属某角色的新消息且该角色开启模拟时，用
+总开关与日记数据（Store key ``cycle@<角色>``/``diary@<角色>``/``journal@<角色>``/
+``review@<角色>``/``stats@<角色>``，角色名原文进 key、不做 normalize），
+注入策略、时区等仍为全局配置（Store key ``settings`` 覆盖层）。
+检测到归属某角色的新消息且该角色开启插件时，按注入策略用
 ``push_message(target_lanlan=<角色>, visibility=[], ai_behavior="read")``
-把当前阶段的身体感受定向注入该角色的模型上下文——多会话下不指定
-target_lanlan 的消息会被宿主整条丢弃。情绪系统把十个动作注册为 ``@llm_tool``
-——负面梯度：冷战沉默/已读不回/敷衍应付/情绪风暴/想要被安抚；中间态：
-心有涟漪（有点小情绪、一哄就好）；正面：暖流涌动（想黏人撒娇）/满潮欢喜
-（开心想分享）；外加通用出口心情转晴与心情手记，
-按 kwargs 里的 ``_ctx.lanlan_name`` 归因到具体角色 shard（缺省归因当前角色）；
-限时动作到期后由同一个 timer 自动解除并广播恢复。宿主主动搭话的暂停是全局
-开关上的引用计数（白名单制：只有重度负面动作生效才暂停，中间态/正面动作
-不暂停），水位存 ``proactive_state``。旧版单角色数据（cycle_state/mood_state/mood_diary）
+把活动感知上下文（在不在电脑前 / 是否在专注做事）定向递给该角色，内容不变不重复递——
+多会话下不指定 target_lanlan 的消息会被宿主整条丢弃。
+1.5.0 起周期（身体节律、阶段提示、潮汐日历）移除；情绪系统（情绪工具、连续心情、
+语气感知）抽离到 ``mood/`` 独立包并停用：插件不导入它，工具与入口都不注册，
+``mood@<角色>`` 数据与 cycle@ 里的旧周期字段原样保留（不迁移、不解读）。
+宿主主动搭话的暂停水位 ``proactive_state`` 机制保留：升级时把 1.4.8 情绪期间
+暂停的开关还给用户，接回情绪时复用。旧版单角色数据（cycle_state/mood_state/mood_diary）
 在启动时一次性迁移归属当前角色，旧 key 保留作备份、不再写入。
 
-结构（1.2 拆分、1.3 能力中心，三个子包）：``core/`` 纯函数层（cycle 周期计算/state Store 布局/
-affect 连续心情/fragments 碎片/journal 日记页/review 我的日记/stats 相处统计/
-capabilities 能力声明表与纯解析——数据进数据出，零 SDK 依赖）；``services/`` 有状态服务（emotion_sense 语气感知/tone_slot 槽位直连）；``mixins/`` 方法层按"对外契约面"拆成八个 Mixin 组合进
+结构（1.2 拆分、1.3 能力中心，三个子包）：``core/`` 纯函数层（clock 日期/state Store 布局/
+fragments 碎片/journal 日记页/review 我的日记/stats 相处统计/
+capabilities 能力声明表与纯解析——数据进数据出，零 SDK 依赖）；``services/`` 有状态服务
+（recent_turns 最近轮次轮询/tone_slot 槽位直连）；``mixins/`` 方法层按"对外契约面"拆成若干 Mixin 组合进
 主类——capabilities（能力中心：统一开关判定/功能管理面板入口/工具显隐同步）、
-shards（分片基建/配置/落盘）、whisper（注入引擎/总线轮询）、senses
-（语气感知/碎片/我的日记/日记邀请）、mood_actions（12 个 @llm_tool+情绪状态机）、
+shards（分片基建/配置/落盘）、whisper（活动感知注入/总线轮询/日记邀请）、senses
+（碎片/我的日记）、diary_tools（手记/片段检索/写日记等 @llm_tool）、
 host_coord（宿主协调/HTTP/工具韧性）、panel（dashboard+面板入口）、debug_entries
 （调试入口）。所有功能开关判定收编至 ``_cap_effective``（否决式：面板「功能管理」
 只写关，打开回落既有配置默认；按角色分片 caps@<角色>/caps@*），新增功能模块在
@@ -51,14 +50,18 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from plugin.sdk.plugin import (
-    Err,
+    Err as Err,
+)
+from plugin.sdk.plugin import (
     NekoPluginBase,
     Ok,
     Result,
-    SdkError,
     lifecycle,
     neko_plugin,
     timer_interval,
+)
+from plugin.sdk.plugin import (
+    SdkError as SdkError,
 )
 from plugin.sdk.plugin import (
     llm_tool as llm_tool,
@@ -77,21 +80,10 @@ from plugin.sdk.plugin import (
 )
 
 # 纯数据/纯函数区段的解耦抽出（第一/二批重构）：state.py = Store 布局/常量表/
-# _MoodState/_LanlanShard 数据类；weekly.py = 周记资格判定；affect.py = 连续心情数学；
-# tone_slot.py = 语气槽位解析与直连。这里导入即再导出——tm._MoodState、
+# _MoodState/_LanlanShard 数据类；tone_slot.py = 槽位解析与直连。
+# 1.5.0：周期（core/cycle.py）移除，时区工具在 core/clock.py；情绪数学随情绪系统
+# 停用搬到 mood/affect.py（mood/ 不被运行代码导入）。这里导入即再导出——tm._MoodState、
 # tm._STORE_SETTINGS、tm._TONE_* 等既有引用路径全部不变；主类只留薄委托方法。
-from .core.affect import (
-    _MOOD_AFFECT_IMPULSES as _MOOD_AFFECT_IMPULSES,
-)
-from .core.affect import (
-    _apply_affect_impulse as _apply_affect_impulse,
-)
-from .core.affect import (
-    _current_affect as _current_affect,
-)
-from .core.affect import (
-    _feed_tone_affect as _feed_tone_affect,
-)
 from .core.appearance import (
     APPEARANCE_FILLS as APPEARANCE_FILLS,
 )
@@ -125,32 +117,7 @@ from .core.appearance import (
 from .core.appearance import (
     parse_image_data_url as parse_image_data_url,
 )
-from .core.cycle import (
-    TideConfigError,
-    build_status_payload,
-    resolve_today,
-)
-from .core.cycle import (
-    _time_bucket as _time_bucket,
-)
-from .core.cycle import (
-    build_body_whisper as build_body_whisper,
-)
-from .core.cycle import (
-    build_month_calendar as build_month_calendar,
-)
-from .core.cycle import (
-    compute_phase_state as compute_phase_state,
-)
-from .core.cycle import (
-    derive_cycle_params as derive_cycle_params,
-)
-from .core.cycle import (
-    parse_anchor_date as parse_anchor_date,
-)
-from .core.cycle import (
-    randomized_default_anchor as randomized_default_anchor,
-)
+from .core.clock import resolve_today
 from .core.fragments import (
     build_fragment_prompt as build_fragment_prompt,
 )
@@ -540,16 +507,17 @@ from .core.stats import (
     summary_payload as summary_payload,
 )
 from .mixins.backup import BackupMixin
+from .mixins.bond import BondMixin
 from .mixins.capabilities import CapabilityMixin
 from .mixins.debug_entries import DebugEntriesMixin
+from .mixins.diary_tools import DiaryToolsMixin
 from .mixins.host_coord import HostCoordMixin
-from .mixins.mood_actions import MoodActionsMixin
 from .mixins.panel import PanelEntriesMixin
 from .mixins.senses import SensesMixin
 from .mixins.shards import ShardsMixin
 from .mixins.whisper import WhisperMixin
 from .services.data_guard import guard_data_operations
-from .services.emotion_sense import EmotionSenseService
+from .services.recent_turns import RecentTurnsService
 from .services.tone_slot import (
     _channel_mode as _channel_mode,
 )
@@ -591,9 +559,10 @@ class ForeverCompanionPlugin(
     BackupMixin,
     CapabilityMixin,
     ShardsMixin,
+    BondMixin,
     WhisperMixin,
     SensesMixin,
-    MoodActionsMixin,
+    DiaryToolsMixin,
     DebugEntriesMixin,
     HostCoordMixin,
     PanelEntriesMixin,
@@ -608,8 +577,6 @@ class ForeverCompanionPlugin(
         self._model_gateway = ModelGateway(self.ctx, logger=lambda: self.logger)
         self._init_data_backup()
         self._tide_cfg: JsonObject = {}
-        self._phases_cfg: JsonObject = {}
-        self._forbidden_words: list[str] = []
         self._mood_cfg: JsonObject = {}
         self._fragments_cfg: JsonObject = {}
         self._journal_cfg: JsonObject = {}
@@ -618,6 +585,10 @@ class ForeverCompanionPlugin(
         self._agent_tier_cfg: JsonObject = {}
         self._stats_cfg: JsonObject = {}
         self._emotion_sense_cfg: JsonObject = {}
+        # 「状态」模块（[bond]）：配置合成视图与按角色的运行态结论（额度/休眠/熔断，只放内存）
+        self._bond_cfg: JsonObject = {}
+        self._bond_runtime: dict[str, str] = {}
+        self._last_bond_dormant_logged = -1000.0
         # 语气感知运行态缓存（_csrf_token / _last_tone_error_logged / _core_config_cache）
         # 已随 EmotionSenseService 持有（A5 第 2 批）；_csrf_token 经下方 property 代理
         # （tests 直读 p._csrf_token），另两者无外部引用点、不再代理
@@ -674,9 +645,6 @@ class ForeverCompanionPlugin(
         # 改报 rejected）。纯内存态：进程重启、槽位/通道被改（路变了）、宿主配置变更
         # 都会复位，让用户"改点东西就能再试一次"，不需要专门的复位入口
         self._channel_break: dict[str, JsonObject] = {}
-        # 面板潮汐日历缓存：key = (角色, 当天日期, 周期参数指纹)；
-        # 参数/锚点/快进/跨天/切角色都会改变 key，自然失效，无需显式清理
-        self._calendar_cache: tuple[tuple, list[JsonObject] | None] = ((), None)
         # 节流哨兵用 -1000.0 而非 0.0：部分平台（如 Linux）time.monotonic() 以 0 为纪元，
         # 首条日志恰在 0.0 附近时"仅一次/每 5 分钟"门控会误判为已记录而吞掉日志。
         self._last_bus_error_logged = -1000.0
@@ -705,53 +673,21 @@ class ForeverCompanionPlugin(
         # 关闭时不注册任何调试入口，面向用户的表面零痕迹
         self._activity_override: JsonObject | None = None
         self._debug_registered = False
-        # 语气感知服务（emotion_sense.py，A5 服务化第 1 批）：主类能力全部经
-        # 延迟解析回调注入（调用时现取）——此刻 self._emotion_sense_cfg 还是 {}，
-        # 且 _refresh_config/测试会整体替换它，p._proactive_http 等也会被实例级
-        # monkeypatch 替换，构造期快照全部会失效；logger 同因（测试桩在构造后
-        # 才注入 p.logger，此刻取 self.logger 会 AttributeError）只能延迟解析
-        self._emotion_sense = EmotionSenseService(
+        # 最近一轮对话 + 宿主 core_config 读取（services/recent_turns.py）：主类能力全部经
+        # 延迟解析回调注入（调用时现取），tests 对主类方法的实例级 monkeypatch 照常生效。
+        # 1.5.0 起语气感知随情绪系统停用（mood/tone_sense.py），这里只剩共用基建。
+        self._recent_turns = RecentTurnsService(
             http=lambda *a, **k: self._proactive_http(*a, **k),
-            # 与 http 同源：Origin 必须等于实际拼 URL 的 base，不能各写一份端口
-            api_base=lambda: self._proactive_api_base(),
-            push=lambda **kw: self.push_message(**kw),
-            cfg_getter=lambda: self._emotion_sense_cfg,
-            mood_enabled=lambda shard=None: self._mood_enabled(shard),
-            # 能力中心接线（1.2.7）：语气感知的开关判定收编至能力层
-            # （含按角色否决集）；未注入时服务回落旧公式（情绪引擎∧配置），
-            # 独立测试可省略本参数
-            cap_enabled=lambda cap_id, shard=None: self._cap_effective(cap_id, shard=shard),
-            gateway_tone=lambda text, lanlan: self._gateway_tone_chat(text, lanlan),
-            phase_state=lambda shard=None: self._current_phase_state(shard),
-            # 语气感知收尾落盘（1.2.2 批次2）：_feed_tone_affect 除心情外还把
-            # 当日语气分布喂进 stats 与我的日记素材（纯内存），过去只靠"下一条
-            # 用户消息"或 shutdown 搭车冲刷——改由本回调一并即时落盘（回调签名
-            # 不变，仍 (lanlan, shard)→awaitable；services 侧不动）
-            save_mood=lambda lanlan, shard: self._save_tone_sense_state(lanlan, shard),
-            feed_affect=lambda shard, label, conf, now=None, weight=1.0: self._feed_tone_affect(
-                shard, label, conf, now=now, weight=weight
-            ),
             core_config_loader=lambda: self._load_core_config(),
-            # 以下四个经主类薄委托中转（tests 实例级 monkeypatch 的是主类方法）
             core_config_path=lambda: self._core_config_path(),
-            resolve_slot=lambda *a, **k: self._resolve_tone_slot(*a, **k),
-            post_chat=lambda *a, **k: self._post_chat_completion(*a, **k),
-            parse_result=lambda *a, **k: self._parse_tone_result(*a, **k),
-            # 服务内部跨方法调用回绕主类薄委托：未来对主类这几个方法做实例级
-            # monkeypatch 后经 _maybe_tone_sense 间接触发也能命中 patch
-            poll_recent=lambda *a, **k: self._poll_recent_turns(*a, **k),
-            analyze_tone=lambda *a, **k: self._analyze_turn_tone(*a, **k),
-            correction_check=lambda *a, **k: self._tone_correction_check(*a, **k),
-            screen_check=lambda *a, **k: self._tone_screen_check(*a, **k),
-            plugin_id=lambda: self.plugin_id,
             logger=lambda: self.logger,
         )
 
     def _today_str(self, cfg: JsonObject | None = None) -> Any:
-        """折算"今天"（timezone 解析在 cycle.resolve_today）。
+        """折算"今天"（timezone 解析在 clock.resolve_today）。
 
         走主包命名空间的 resolve_today（tests 猴补丁 tm.resolve_today 的契约锚点：
-        调用点必须读 forever_companion 模块全局，直接 from .core.cycle import 的本地名
+        调用点必须读 forever_companion 模块全局，直接 from .core.clock import 的本地名
         收不到 patch——拆分后各 mixin 的调用统一经此薄方法转发）。
         """
         source = cfg if cfg is not None else self._tide_cfg
@@ -882,34 +818,11 @@ class ForeverCompanionPlugin(
         # 能力中心（1.2.7）：工具显隐同步在状态载入后跑一次（高级选项开着
         # 且能力关着时，刚注册的 12 工具里关着的几个当场从宿主可见面摘除）
         self._sync_tool_visibility()
-        # 到期情绪清理（所有已载入 shard；重启后状态自愈交给监督循环统一处理）
-        for lanlan, shard in list(self._shards.items()):
-            if shard.loaded and self._expire_timed_action_if_due(shard):
-                await self._save_shard_mood(lanlan, shard)
         current = self._current_shard_name()
         shard = self._get_shard(current)
-        # 首次启动（store 里没有水位）时不触发开场白：刚启动就主动搭话
-        # 会显得突兀，且用户手动启停插件会造成重复打扰
-        if not shard.cycle.get("phase_seen"):
-            try:
-                shard.cycle["phase_seen"] = self._current_phase_state(shard).phase
-            except TideConfigError:
-                pass
-        try:
-            phase = self._current_phase_state(shard)
-        except TideConfigError as exc:
-            # 配置非法（如 Store 覆盖层存了坏参数）：明确报错，
-            # 默认 startup_failure="warn" 下进程保活并标记降级，
-            # 用户可在面板修正后由 config_change 恢复
-            self.logger.warning("startup with invalid tide config: {}", exc)
-            return Err(SdkError(f"invalid tide config: {exc}"))
-        self.logger.info(
-            "startup ok: lanlan={} enabled={} phase={} day={} advance_days={}",
-            current, self._enabled(shard), phase.phase, phase.cycle_day,
-            shard.cycle.get("advance_days", 0),
-        )
+        self.logger.info("startup ok: lanlan={} enabled={}", current, self._enabled(shard))
         self._sync_debug_entries()
-        return Ok(build_status_payload(phase, enabled=self._enabled(shard)))
+        return Ok({"enabled": self._enabled(shard)})
 
     @lifecycle(id="shutdown")
     async def shutdown(self, **_: Any):
@@ -917,7 +830,7 @@ class ForeverCompanionPlugin(
         if not self._state_trusted:
             # 本次启动没能在 store 通电后读到真实状态（见 _ensure_store_ready），
             # 内存里的分片是从"空"起步、混着本次会话改动的幻影。整体回写会把上一
-            # 次真实保存的开关/锚点/快进/三本日记覆写掉——宁可本次不落盘
+            # 次真实保存的开关/三本日记覆写掉——宁可本次不落盘
             # （会话内的单点写入仍各自落过），也不毁掉历史。
             self.logger.warning(
                 "shutdown with untrusted startup load: skipping wholesale re-save "
@@ -934,9 +847,8 @@ class ForeverCompanionPlugin(
             await self._save_shard_journal(lanlan, shard)
             # 会话末补刷（1.2.2）：shutdown 过去不涵盖 stats@/review@ 两个 key，
             # 关闭时补刷兜底（有内容才写，不给从未积累过的角色造空壳键）。
-            # 批次2 起语气分布/情绪事件/和好等增量已在产生点即时落盘
-            # （_save_tone_sense_state/_apply_mood_action 等），这里保留为
-            # 中途写失败等残余窗口的最后一道兜底。
+            # 增量已在产生点即时落盘，这里保留为中途写失败等残余窗口的最后一道兜底。
+            # mood@ 照常回写：情绪系统停用后数据原样保留（见 mood/），不增不减。
             if shard.stats:
                 await self._save_shard_stats(lanlan, shard)
             if shard.review or shard.review_stats:
@@ -951,8 +863,7 @@ class ForeverCompanionPlugin(
         # [capabilities] 段可能变了（含 hide_disabled_tools）：重同步工具显隐
         self._sync_tool_visibility()
         # 按旧配置/旧端口解析出的缓存作废：宿主 API base、语气槽位下拉选项、
-        # 宿主管线槽位解析（[fragments/review].mode 与宿主槽位配置都可能刚变；
-        # 日历缓存 key 含参数指纹与当天日期，自然失效，无需清理）
+        # 宿主管线槽位解析（[fragments/review].mode 与宿主槽位配置都可能刚变）
         self._proactive_api_base_cache = None
         self._tone_slot_options_cache = (None, -1000.0)
         self._host_slot_cache = {}
@@ -961,12 +872,7 @@ class ForeverCompanionPlugin(
         self._channel_break = {}
         self._model_gateway.status.clear()
         self._sync_debug_entries()
-        # 锚点/周期参数变了，重新校验一次并报告（针对当前角色 shard）
-        try:
-            phase = self._current_phase_state()
-        except TideConfigError as exc:
-            return Err(SdkError(f"invalid tide config: {exc}"))
-        return Ok(build_status_payload(phase, enabled=self._enabled()))
+        return Ok({"enabled": self._enabled()})
 
 
     @timer_interval(id="diary_write_tick", seconds=2, auto_start=True)
@@ -1020,39 +926,27 @@ class ForeverCompanionPlugin(
                 # 消息归属角色未开启模拟时不驱动其 shard（per-shard 的 fail-closed）
                 if self._enabled(msg_shard):
                     injected = await self._handle_new_user_message(ts, text, msg_lanlan)
-        # 阶段变化的开场白（不依赖用户消息，独立检查）：
-        # 只对当前角色 shard 检查，避免对未查看的角色主动搭话
-        opener_sent = False
-        try:
-            opener_sent = await self._maybe_phase_opener(
-                self._current_phase_state(current_shard), current, current_shard
-            )
-        except TideConfigError as exc:
-            self.logger.debug("skip phase opener, bad config: {}", exc)
-        # 语气感知：diff 最近回复，按筛选/校正模式递提醒（只对当前角色，零延迟后置分析）
-        tone_sensed = await self._maybe_tone_sense(current, current_shard)
-        # 时光日记·自动碎片：同一轮 recent 数据上独立水位捕获主人的重要话语
-        #（放在语气感知之后：语气感知已 poll 过时本轮直接复用缓存，不重复拉取）
+        # 「状态」：排在碎片之前——两者共用 agent 槽的 300 秒间隔地板，状态分析本身
+        # 至少隔 5 分钟才跑一次，排前面碎片不会被饿死，反过来状态会被每轮碎片挤掉
+        bond_result = await self._maybe_bond_analysis(current, current_shard)
+        # 时光日记·自动碎片：读取最近一轮对话，独立水位捕获主人的重要话语。
+        # 1.5.0 起语气感知、持续极端心情邀请随情绪系统停用（mood/），阶段开场白随周期移除
         fragment_captured = await self._maybe_capture_fragments(current, current_shard)
-        # 持续极端心情的动作邀请（看"持续状态"，与单轮浓度的语气 nudge 互补）
-        extreme_invited = self._maybe_extreme_affect_invite(current, current_shard)
         # 我的日记：双门槛攒够就成文一篇（放在链路末尾——成文是一次模型调用，
         # 放前面会拖慢注入/语气感知的时序；写完只落 Store，不打扰任何人）
         review_written, _review_reason = await self._maybe_write_review(current, current_shard)
         memory_reviewed = await self._maybe_maintain_memories(current, current_shard)
         # 相处统计：跨月时封卷上个月的月报 + 纪念日当天注入一次轻语。
         # 放在链路末尾（与 review 同理：统计副作用不挡注入时序）；
-        # 纪念日不依赖消息，独立检查（与阶段开场白同例，只对当前角色）
+        # 纪念日不依赖消息，独立检查（只对当前角色）
         await self._seal_stats_months(current, current_shard)
         anniversary_pushed = await self._maybe_anniversary_push(current, current_shard)
         return Ok({
             "injected": injected,
-            "opener_sent": opener_sent,
-            "tone_sensed": tone_sensed,
             "fragment_captured": fragment_captured,
-            "extreme_invited": extreme_invited,
             "review_written": review_written,
             "memory_reviewed": memory_reviewed,
             "anniversary_pushed": anniversary_pushed,
+            "bond": bond_result,
         })
 

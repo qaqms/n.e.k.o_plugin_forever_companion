@@ -522,8 +522,8 @@ def test_dashboard_channel_light_is_green_on_free_route(plugin_factory, tm) -> N
         "enabled": True, "dormant_reason": "", "transport": tm._CHANNEL_TRANSPORT_HOST,
     }
     assert cs["review"]["transport"] == tm._CHANNEL_TRANSPORT_HOST
-    # 语气默认经宿主情感端点，transport 一并如实标出（没有 mode 旋钮也有走法可报）
-    assert cs["tone"]["transport"] == tm._CHANNEL_TRANSPORT_HOST
+    # 1.5.0 语气感知停用：通道状态不再报 tone
+    assert "tone" not in cs
 
 
 def test_dashboard_reports_fallback_and_custom_mode(plugin_factory, tm) -> None:
@@ -544,10 +544,6 @@ def test_dashboard_reports_fallback_and_custom_mode(plugin_factory, tm) -> None:
     cs = run(p.dashboard())["channel_status"]
     assert cs["fragments"]["dormant_reason"] == "free_route"
     assert cs["fragments"]["transport"] == tm._CHANNEL_TRANSPORT_DIRECT
-    # 语气选了非默认槽位 = 直连（本次没碰它的行为，只补 transport 口径）
-    p._emotion_sense_cfg["slot"] = "conversation"
-    cs = run(p.dashboard())["channel_status"]
-    assert cs["tone"]["transport"] == tm._CHANNEL_TRANSPORT_DIRECT
 
 
 def test_update_settings_roundtrips_mode(plugin_factory, tm) -> None:

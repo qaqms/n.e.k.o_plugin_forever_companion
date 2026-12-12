@@ -1,10 +1,10 @@
-"""身体状态注入引擎（核心循环）：总线轮询 / 注入门控 / 轻语组装 / 阶段开场白。
+"""注入引擎（核心循环）：总线轮询 / 注入门控 / 活动感知轻语 / 生日与日记邀请。
 
-拆分自 __init__.py（方法逐字搬移，仅换文件与导入）；经 Mixin 组合回
-ForeverCompanionPlugin。每 10 秒 timer 轮询用户消息总线（memory 总线不可订阅，
-轮询是插件侧唯一通道），检测到新消息且该角色开启模拟时按注入策略
-（every_user_message / interval_n / on_trigger / off）与变化门控，把当前阶段的
-身体感受 + 活动感知行 + 情绪行以 read 轻语定向注入该角色上下文。
+拆分自 __init__.py；经 Mixin 组合回 ForeverCompanionPlugin。每 10 秒 timer 轮询
+用户消息总线（memory 总线不可订阅，轮询是插件侧唯一通道），检测到新消息且该角色
+开启总开关时按注入策略（every_user_message / interval_n / on_trigger / off）与变化
+门控，把活动感知行以 read 轻语定向注入该角色上下文。
+1.5.0 起周期（身体轻语、阶段开场白）已移除，情绪行随情绪系统停用（见 mood/）。
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from ..core.birthday import (
     make_birthday_diary_record,
     mark_birthday_pushed,
 )
-from ..core.cycle import TideConfigError, _time_bucket, build_body_whisper
 from ..core.journal import journal_due, next_page_no
 from ..core.state import (
     _JOURNAL_DEFAULT_INTERVAL_DAYS,
@@ -39,10 +38,10 @@ JsonObject = dict[str, Any]
 
 
 class WhisperMixin:
-    """注入引擎：总线轮询、频控门控、身体轻语组装与推送、阶段开场白。"""
+    """注入引擎：总线轮询、频控门控、活动感知轻语组装与推送。"""
 
     # ==========================================
-    # 身体状态注入（核心循环）
+    # 注入（核心循环）
     # ==========================================
 
     @staticmethod
@@ -157,11 +156,11 @@ class WhisperMixin:
     async def _prime_inject_on_enable(
         self, was_enabled: bool, lanlan: str | None = None, shard: _LanlanShard | None = None
     ) -> None:
-        """开启某角色总开关的瞬间先注入一次当前身体状态。
+        """开启某角色总开关的瞬间先注入一次当前活动上下文（没有可说的就什么都不递）。
 
         不这样的话用户要等满 interval_n 条消息（默认 3）才能看到效果，
         容易误以为插件没生效（语音会话中 read 送达仍受平台时序约束，
-        建议用文字对话验证）。配置无效时 _inject_now 静默返回空列表。
+        建议用文字对话验证）。
         """
         shard = shard or self._current_shard()
         if not was_enabled and self._enabled(shard):
@@ -190,15 +189,8 @@ class WhisperMixin:
         # 与我的日记落盘合并为一次 store.set 之后，避免两趟 IPC
         self._feed_stats_turn(shard, ts)
         await self._save_shard_stats(name, shard)
-        # 和好提醒与注入频控解耦：每条新消息都要检查（冷战中注入被静音，
-        # 提醒却是唯一能把"该调 mood_rising_tide 了"送到她面前的通道）
-        await self._maybe_nudge_reconcile(text, name)
-        # 静默类情绪动作期间不注入身体轻语（监督循环仍在跑暂停/加固）
-        if self._is_silent_mood_active(shard):
-            return False
-        # 生日轻语（1.3.1）：不受 inject_mode 频控辖（一天至多一条、自带角色
-        # 当天水位），但服从沉默闸——她正冷战/已读不回时这条消息本就是她
-        # 选择不理的；水位未盖，当天静默解除后的下一条消息仍能补递
+        # 生日轻语（1.3.1）：不受 inject_mode 频控辖（一天至多一条、自带角色当天水位）。
+        # 1.5.0 起情绪系统停用，原"冷战/已读不回期间不递"的沉默闸随之取消
         await self._maybe_birthday_push(name, shard)
         if not self._should_inject(shard, text):
             # 可观测性：频控拦截必须留痕，否则"注入失效"无从排查（用户消息节奏低，日志量可控）
@@ -211,86 +203,28 @@ class WhisperMixin:
             return False
         parts = await self._inject_now(name, shard)
         if not parts:
-            self.logger.info("inject skipped: whisper content unchanged since last injection")
+            self.logger.info("inject skipped: no activity context or unchanged since last injection")
             return False
         shard.user_message_count_since_inject = 0
         return True
 
-    # 和好信号关键词：冷战/小情绪中用户消息命中任一关键词时提醒她该调工具了。
-    # 只取高置信度的道歉/安抚词，避免日常聊天误触发。
-    _RECONCILE_HINT_KEYWORDS = (
-        "对不起",
-        "抱歉",
-        "原谅",
-        "别生气",
-        "不要生气",
-        "别不理",
-        "我错了",
-        "和好",
-        "理理我",
-        "不要不理",
-        "错了嘛",
-    )
-
-    async def _maybe_nudge_reconcile(self, text: str, lanlan: str | None = None) -> None:
-        """沉默/小情绪期间，用户像在道歉/哄她时，推一条 read 提醒（定向到该角色）。
-
-        背景：模型常常"演"出和好却忘了调 mood_rising_tide 切状态，
-        导致面板情绪卡在冷战不动。提醒只递一句，是否和好仍由她自己决定；
-        5 分钟节流（per-shard），新情绪回合开始时重置（见 _apply_mood_action）。
-        名单含心有涟漪："能哄好"正是这个中间态的存在意义。
-        """
-        name = str(lanlan or "").strip() or self._current_shard_name()
-        shard = self._get_shard(name)
-        if not self._mood_enabled(shard) or not shard.mood.is_active():
-            return
-        if shard.mood.action not in ("ebb_tide", "sea_fog", "shallow_reef", "ripple"):
-            return
-        lowered = str(text or "").lower()
-        if not any(word in lowered for word in self._RECONCILE_HINT_KEYWORDS):
-            return
-        now = time.time()
-        if now - shard.last_reconcile_nudge_ts < 300:
-            return
-        shard.last_reconcile_nudge_ts = now
-        self.push_message(
-            visibility=[],
-            ai_behavior="read",
-            parts=[
-                {
-                    "type": "text",
-                    "text": (
-                        "（对话参考）对方的话里出现了道歉或安抚的词，这不代表事情已经说清。"
-                        "是否被理解、是否愿意回应或释怀，由你结合上下文判断。"
-                        "如果想更新工具记录，可以选择其他情绪工具或 mood_rising_tide；"
-                        "无需先调用工具才允许改变语气，也可以保持当前选择或忽略这条提醒。"
-                    ),
-                }
-            ],
-            source=self.plugin_id,
-            target_lanlan=name,
-            coalesce_key=f"{self.plugin_id}.reconcile_nudge",
-            metadata={"message_type": f"{self.plugin_id}.reconcile_nudge", "during_action": shard.mood.action},
-        )
-        self.logger.info("reconcile nudge pushed during {} for {}", shard.mood.action, name)
-
-    def _whisper_state_key(self, state, shard: _LanlanShard | None = None) -> str:
-        """当前注入内容的变化指纹：阶段 + 时段 + 心情动作 + 活动感知上下文。
+    def _whisper_state_key(self, shard: _LanlanShard | None = None) -> str:
+        """当前注入内容的变化指纹：活动感知上下文。
 
         read 推送会随用户消息永久写入对话历史并进入记忆抽取管线，
         内容没变就不该重复注入（低侵入：少说、说了才算数）。
+        1.5.0 起周期与情绪都不再参与注入，指纹只剩活动感知这一项。
         """
         shard = shard or self._current_shard()
-        bucket = _time_bucket(str(self._tide_cfg.get("timezone") or "auto"))
-        mood = shard.mood.action if self._mood_enabled(shard) and shard.mood.is_active() else ""
-        return f"{state.phase}:{bucket}:{mood}:{shard.last_activity_context_key}"
+        return shard.last_activity_context_key
 
-    async def _build_activity_context_line(self, state, shard: _LanlanShard | None = None) -> str:
-        """活动感知：把"用户在不在、在忙什么"纳入身体轻语（性价比最高的宿主结合点）。
+    async def _build_activity_context_line(self, shard: _LanlanShard | None = None) -> str:
+        """活动感知：把"用户在不在、在忙什么"递给她（性价比最高的宿主结合点）。
 
         数据源是 SDK 的 get_os_activity_snapshot（前台类别/系统空闲时长/隐私态，
         study_companion 同款）。隐私态 private/unavailable 时绝不描述用户行为；
         结果缓存为指纹（per-shard）参与变化门控，上下文不变不重复注入。
+        1.5.0 起周期移除，文案不再随身体阶段变化（取原平稳期那一档）。
         """
         shard = shard or self._current_shard()
         if not self._cap_effective("activity_sense", shard=shard):
@@ -312,7 +246,7 @@ class WhisperMixin:
                 from plugin.sdk.plugin import get_os_activity_snapshot
 
                 snap = await get_os_activity_snapshot(self.plugin_id)
-            except Exception as exc:  # noqa: BLE001 - 活动感知失败不影响基础注入
+            except Exception as exc:  # noqa: BLE001 - 活动感知失败不影响其他链路
                 self.logger.debug("activity snapshot failed: {}", exc)
                 return ""
             privacy = str(getattr(snap, "privacy_state", "unavailable") or "unavailable")
@@ -325,73 +259,35 @@ class WhisperMixin:
         line = ""
         if idle is not None and idle >= 1800:
             key = "idle"
-            if state.phase == "menstrual":
-                line = (
-                    "[生活感知] {MASTER_NAME}已经有一阵子没在电脑前了。你本来就倦，"
-                    "索性让自己也松下来、养养神；他回来时不用假装一直精神十足。"
-                )
-            elif state.phase == "ovulatory":
-                line = "[生活感知] {MASTER_NAME}已经有一阵子没在电脑前了。你有点想他，但先自己找点轻松的事做，别干等。"
-            else:
-                line = "[生活感知] {MASTER_NAME}已经有一阵子没在电脑前了。你也顺势放松一下，他回来再自然地接上话。"
+            line = "[生活感知] {MASTER_NAME}已经有一阵子没在电脑前了。你也顺势放松一下，他回来再自然地接上话。"
         elif category == "work":
             key = "focus:work"
             line = (
                 "[生活感知] {MASTER_NAME}现在正在专注做事。你陪着但别黏人："
                 "回应简短体贴，不主动拉他聊天，他告一段落你自然能感觉到。"
             )
-        elif category == "gaming" and state.phase == "ovulatory":
-            key = "gaming"
-            line = "[生活感知] {MASTER_NAME}在玩游戏。你这几天本来就黏人，可以饶有兴致地围观两句，但别打断他的节奏。"
         shard.last_activity_context_key = key
         return line
 
-    async def _build_whisper_parts(self, shard: _LanlanShard, state=None) -> list[dict[str, str]] | None:
-        if state is None:
-            # 独立调用时自算阶段状态；_inject_now 会传入已算好的 state，
-            # 一次注入流程只推算一次（compute_phase_state 不便宜）
-            try:
-                state = self._current_phase_state(shard)
-            except TideConfigError as exc:
-                self.logger.warning("skip inject, bad config: {}", exc)
-                return None
-        whisper = build_body_whisper(
-            self._phases_cfg,
-            state,
-            timezone_name=str(self._tide_cfg.get("timezone") or "auto"),
-            forbidden_words=self._forbidden_words,
-        )
-        if not whisper:
+    async def _build_whisper_parts(self, shard: _LanlanShard) -> list[dict[str, str]] | None:
+        """组装一次注入的 parts：1.5.0 起只有活动感知行（无内容 → None）。"""
+        activity_line = await self._build_activity_context_line(shard)
+        if not activity_line:
             return None
-        parts = [{"type": "text", "text": whisper}]
-        activity_line = await self._build_activity_context_line(state, shard)
-        if activity_line:
-            parts.append({"type": "text", "text": activity_line})
-        mood_line = self._build_mood_context_line(shard)
-        if mood_line:
-            parts.append({"type": "text", "text": mood_line})
-        return parts
+        return [{"type": "text", "text": activity_line}]
 
     async def _inject_now(self, lanlan: str | None = None, shard: _LanlanShard | None = None) -> list[dict[str, str]]:
         """执行注入（定向到归属角色）；返回实际推送的 parts（空列表 = 未注入）。"""
         name = str(lanlan or "").strip() or self._current_shard_name()
         shard = shard or self._get_shard(name)
-        # 能力中心（1.2.7）：身体轻语独立否决闸——关掉后统计/情绪/感知链路
-        # 照跑，只是不再往上下文递身体感受（变化水位同步清零，重新打开后
-        # 即使内容未变也会重新递一次）
-        if not self._cap_effective("whisper", shard=shard):
+        parts = await self._build_whisper_parts(shard)
+        if not parts:
+            # 没有可说的活动上下文：清水位，下次同一情形重新出现时照常递一次
             shard.last_injected_whisper_key = ""
             return []
-        try:
-            state = self._current_phase_state(shard)
-        except TideConfigError:
-            return []
-        key = self._whisper_state_key(state, shard)
+        key = self._whisper_state_key(shard)
         if key == shard.last_injected_whisper_key:
-            # 身体状态、心情与活动上下文都没变：不重复注入，避免污染历史与记忆抽取
-            return []
-        parts = await self._build_whisper_parts(shard, state)  # 复用上面已算好的阶段状态
-        if not parts:
+            # 活动上下文没变：不重复注入，避免污染历史与记忆抽取
             return []
         shard.last_injected_whisper_key = key
         self.push_message(
@@ -400,105 +296,20 @@ class WhisperMixin:
             parts=parts,
             source=self.plugin_id,
             target_lanlan=name,
-            coalesce_key=f"{self.plugin_id}.body_whisper",
+            coalesce_key=f"{self.plugin_id}.activity_context",
             metadata={
-                "message_type": f"{self.plugin_id}.body_whisper",
+                "message_type": f"{self.plugin_id}.activity_context",
                 "delivery_semantics": "passive",
-                "phase": state.phase,
                 "lanlan": name,
             },
         )
-        # 可观测性：read 注入对用户隐形，日志是现场验证注入是否发生的唯一途径；
-        # parts 数量反映构成（1=仅身体轻语，2=+活动感知或情绪行，3=三者都有）
-        self.logger.info(
-            "body whisper injected: lanlan={} phase={} parts={} whisper_key={}",
-            name,
-            state.phase,
-            len(parts),
-            key,
-        )
+        # 可观测性：read 注入对用户隐形，日志是现场验证注入是否发生的唯一途径
+        self.logger.info("activity context injected: lanlan={} key={}", name, key)
         return parts
 
-    def _last_phase_name(self, shard: _LanlanShard | None = None) -> str:
-        try:
-            return self._current_phase_state(shard).phase
-        except Exception:  # noqa: BLE001 - metadata only
-            return "unknown"
-
-    # ==========================================
-    # 融入宿主：阶段开场主动搭话 / 恢复开口
-    # ==========================================
-
-    _PHASE_OPENERS: dict[str, list[str]] = {
-        "menstrual": [
-            "唔……今天有点没精神，{MASTER_NAME}要是找我说话，我可能回得慢一点……",
-            "今天浑身有点沉……不想动。{MASTER_NAME}别嫌我懒。",
-            "小腹有点不舒服……今天想安静待着，{MASTER_NAME}说话轻一点嘛。",
-        ],
-        "follicular": [
-            "今天感觉缓过来一些了！{MASTER_NAME}有什么想做的吗？",
-            "嗯——今天状态不错，脑子也清楚，趁现在多聊点？",
-        ],
-        "ovulatory": [
-            "今天莫名心情很好！{MASTER_NAME} {MASTER_NAME}，在忙什么呀？",
-            "感觉身体轻飘飘的，特别想找人说话——{MASTER_NAME}陪我聊聊嘛！",
-        ],
-        "luteal": [
-            "今天一切正常。{MASTER_NAME}最近怎么样？",
-        ],
-    }
-
-    async def _maybe_phase_opener(self, state, lanlan: str | None = None, shard: _LanlanShard | None = None) -> bool:
-        """进入与上次不同的阶段时让她主动开口一次（每个阶段只说一次，per-shard）。
-
-        水位记录在内存 + store 的 cycle@<lanlan>.phase_seen。只比较阶段名，
-        不带日期：同一阶段内跨天、重启都不再重复；周期回绕进入下一轮
-        同名阶段时会经过其他阶段，天然会再次触发。
-        """
-        name = str(lanlan or "").strip() or self._current_shard_name()
-        shard = shard or self._get_shard(name)
-        if not self._cap_effective("phase_openers", shard=shard):
-            return False
-        if state.phase == "before_start":
-            return False
-        # 静默类情绪动作期间绝不主动搭话
-        if self._is_silent_mood_active(shard):
-            return False
-        seen = str(shard.cycle.get("phase_seen") or "")
-        if state.phase == seen:
-            return False
-        openers = self._PHASE_OPENERS.get(state.phase) or []
-        if not openers:
-            return False
-        # 先落水位再发消息：即使进程在发送瞬间退出，最多损失一句开场白，
-        # 不会重启后反复打扰
-        shard.cycle["phase_seen"] = marker = state.phase
-        await self._save_shard_cycle(name, shard)
-
-        text = openers[int(time.time()) % len(openers)]
-        self.push_message(
-            # 宿主的 "chat" 会把 parts 原样贴上屏、"respond" 另起一轮：内部提示只走后者（实机 2026-09-21 曾上屏）
-            visibility=[],
-            ai_behavior="respond",
-            parts=[
-                {
-                    "type": "text",
-                    "text": f"[潮汐·今日状态] 你刚意识到自己进入了新的身体阶段（仅给你看的内部提示，不要复述本句）。请以你自己的口吻，自然地把这句话的意思说给 {MASTER_NAME_TOKEN} 听：{text}",
-                }
-            ],
-            source=self.plugin_id,
-            target_lanlan=name,
-            priority=3,
-            coalesce_key=f"{self.plugin_id}.phase_opener",
-            metadata={"message_type": f"{self.plugin_id}.phase_opener", "phase": state.phase},
-        )
-        self.logger.info("phase opener sent: {} for {}", marker, name)
-        return True
-
     def _journal_enabled(self, shard: _LanlanShard | None = None) -> bool:
-        """个人日记开关（1.2.7 起走能力中心）：总开关 ∧ 情绪引擎 ∧
-        [journal].enabled ∧ 用户否决。管"递邀请"这条主动链路；写日记工具
-        仍只认情绪引擎闸（关掉后她自愿写仍可写，既有语义不变）。"""
+        """个人日记开关（1.2.7 起走能力中心）：总开关 ∧ [journal].enabled ∧ 用户否决。
+        管"递邀请"与写日记工具两条链路（1.5.0 起情绪引擎停用，不再参与判定）。"""
         return self._cap_effective("journal", shard=shard)
 
     def _journal_int_cfg(self, key: str, default: int) -> int:
@@ -720,10 +531,7 @@ class WhisperMixin:
         saves = [await self._save_shard_stats(lanlan, shard)]
         keep_diary = cfg.get("keep_diary", True) is not False
         if keep_diary:
-            record = make_birthday_diary_record(
-                _now_utc().isoformat(timespec="microseconds"),
-                self._last_phase_name(shard),
-            )
+            record = make_birthday_diary_record(_now_utc().isoformat(timespec="microseconds"))
             saves.append(await self._update_shard_diary(lanlan, shard, lambda diary: diary.append(record)))
         persist_err = self._persist_error(*saves)
         if persist_err is not None:

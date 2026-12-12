@@ -129,17 +129,16 @@ def mark_birthday_pushed(stats: JsonObject, today: object) -> JsonObject:
     return fresh
 
 
-def make_birthday_diary_record(ts_iso: str, phase: str) -> JsonObject:
+def make_birthday_diary_record(ts_iso: str) -> JsonObject:
     """生日当天的时光日记纪念条目（她的手记形态，插件代笔、固定文案）。
 
-    与 mood_drift_bottle 落的条目同形（ts/source/phase/mood/entry），额外带
+    与 mood_drift_bottle 落的条目同形（ts/source/mood/entry；1.5.0 起不再带周期阶段 phase），额外带
     kind="birthday" 供未来按类检索；时间线对未知字段宽容（diary.tsx 只认既有键）。
     """
     return {
         "ts": str(ts_iso),
         "source": "self",
         "kind": "birthday",
-        "phase": str(phase or ""),
         "mood": "开心",
         "entry": _BIRTHDAY_DIARY_ENTRY,
     }

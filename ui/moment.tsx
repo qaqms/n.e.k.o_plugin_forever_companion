@@ -4,7 +4,7 @@
 // hosted-tsx 约束：唯一 export 排在任何 JSX 闭合标签之前；辅助组件放文件尾部靠函数声明提升
 import { Card, EmptyState, StatusBadge } from "@neko/plugin-ui"
 import type { BirthdayView, HeatDay, Heatmap, MonthReport, StatsBadge, StatsSummary, TFunc } from "./types"
-import { heatLevel, heatThresholds, monthLabel, moodDotColor, toneLabelKey } from "./utils"
+import { heatLevel, heatThresholds, monthLabel } from "./utils"
 import { AdaptiveTip } from "./tmswitch"
 import { BirthdaySettingsCard } from "./birthdaycard"
 
@@ -99,20 +99,6 @@ function SummaryHero(props: { t: TFunc; summary?: StatsSummary; lanlan?: string 
       label: t("panel.stats.sum.streak", { defaultValue: "当前连续" }),
       hint: t("panel.stats.sum.streakHint", { defaultValue: "最长连续 {n} 天" }).replace("{n}", String(s.longest_streak ?? 0)),
     },
-    {
-      key: "fight",
-      value: t("panel.stats.sum.fightValue", { defaultValue: "{c} / {m}" })
-        .replace("{c}", String(s.cold_wars ?? 0))
-        .replace("{m}", String(s.made_ups ?? 0)),
-      label: t("panel.stats.sum.fight", { defaultValue: "冷战 / 和好" }),
-      hint: t("panel.stats.sum.fightHint", { defaultValue: "仅统计角色自主触发的情绪；和好指主动恢复平静" }),
-    },
-    {
-      key: "warm",
-      value: String(s.warm_moments ?? 0),
-      label: t("panel.stats.sum.warm", { defaultValue: "开心时刻" }),
-      hint: t("panel.stats.sum.warmHint", { defaultValue: "角色自主触发的「暖流涌动」与「满潮欢喜」次数" }),
-    },
   ]
   return (
     <div className="tm-hero-card">
@@ -167,7 +153,7 @@ function lastAnniversaryNode(days: number): number {
 }
 
 // 徽章墙兜底数据：dashboard 的 stats_summary 异常兜底路径会返回空 badges，
-// 用与后端同构的 8 枚标准徽章占位（全锁定态），避免页底卡片空壳
+// 用与后端同构的 13 枚标准徽章占位（全锁定态），避免页底卡片空壳
 const FALLBACK_BADGES: StatsBadge[] = [
   { id: "d7", days: 7, unlocked: false, date: "" },
   { id: "d30", days: 30, unlocked: false, date: "" },
@@ -177,6 +163,11 @@ const FALLBACK_BADGES: StatsBadge[] = [
   { id: "first_diary", unlocked: false, date: "" },
   { id: "first_journal", unlocked: false, date: "" },
   { id: "first_review", unlocked: false, date: "" },
+  { id: "bond_tier1", unlocked: false, date: "" },
+  { id: "bond_tier2", unlocked: false, date: "" },
+  { id: "bond_tier3", unlocked: false, date: "" },
+  { id: "bond_awaken", unlocked: false, date: "" },
+  { id: "bond_locked", unlocked: false, date: "" },
 ]
 
 // 徽章墙（成就卡片式 2.0）：2 列横排卡片，左图标右文案。蓝色系月光/潮汐/羽毛意象；
@@ -233,6 +224,10 @@ function badgeShape(badge: StatsBadge): string {
   if (id === "first_diary") return "quill"
   if (id === "first_journal") return "book"
   if (id === "first_review") return "letter"
+  if (id === "bond_tier2") return "half"
+  if (id === "bond_tier3") return "full"
+  if (id === "bond_awaken") return "quill"
+  if (id === "bond_locked") return "orbit"
   return "crescent"
 }
 
@@ -304,6 +299,11 @@ function badgeLabel(t: TFunc, badge: StatsBadge): string {
     first_diary: t("panel.stats.badge.firstDiary", { defaultValue: "第一篇手记" }),
     first_journal: t("panel.stats.badge.firstJournal", { defaultValue: "第一页日记" }),
     first_review: t("panel.stats.badge.firstReview", { defaultValue: "第一篇我的日记" }),
+    bond_tier1: t("panel.stats.badge.bondTier1", { defaultValue: "初次靠近" }),
+    bond_tier2: t("panel.stats.badge.bondTier2", { defaultValue: "无话不谈" }),
+    bond_tier3: t("panel.stats.badge.bondTier3", { defaultValue: "形影不离" }),
+    bond_awaken: t("panel.stats.badge.bondAwaken", { defaultValue: "开窍" }),
+    bond_locked: t("panel.stats.badge.bondLocked", { defaultValue: "路线已定" }),
   }
   return map[id] || id
 }
@@ -540,7 +540,7 @@ function MonthNav(props: {
   )
 }
 
-// 月报正文：玻璃数字卡 + 语气主色胶囊 + 本月声音（玻璃引言卡）
+// 月报正文：玻璃数字卡 + 本月声音（玻璃引言卡）。1.5.0 起情绪停用，冷战/开心/语气不再展示
 function MonthReportView(props: { t: TFunc; month?: MonthReport | null }) {
   const { t, month } = props
   if (!month || !month.month) {
@@ -552,11 +552,6 @@ function MonthReportView(props: { t: TFunc; month?: MonthReport | null }) {
     )
   }
   const m = month
-  const toneEntries = Object.entries(m.tone || {}).slice(0, 3)
-  const valence = m.valence_avg === null || m.valence_avg === undefined ? null : Number(m.valence_avg)
-  const valenceWord = valence === null
-    ? t("panel.journal.trend.unknown", { defaultValue: "暂无" })
-    : t(valence > 0.2 ? "panel.journal.trend.warm" : valence >= -0.2 ? "panel.journal.trend.calm" : "panel.journal.trend.cold", { defaultValue: "" })
   return (
     <div className="tm-month-report">
       <div className="tm-month-grid">
@@ -580,36 +575,7 @@ function MonthReportView(props: { t: TFunc; month?: MonthReport | null }) {
           label={t("panel.stats.month.streak", { defaultValue: "最长连续" })}
           value={t("panel.stats.month.daysValue", { defaultValue: "{n} 天" }).replace("{n}", String(m.longest_streak || 0))}
         />
-        <MonthCell
-          label={t("panel.stats.month.fight", { defaultValue: "冷战 / 和好" })}
-          value={t("panel.stats.month.fightValue", { defaultValue: "{c} / {m}" })
-            .replace("{c}", String(m.cold_wars || 0))
-            .replace("{m}", String(m.made_ups || 0))}
-        />
-        <MonthCell
-          label={t("panel.stats.month.warm", { defaultValue: "开心时刻" })}
-          value={t("panel.stats.month.daysValue", { defaultValue: "{n} 天" }).replace("{n}", String(m.warm_moments || 0))}
-        />
       </div>
-
-      {/* 语气主色：她这个月回复的整体色调 */}
-      {toneEntries.length ? (
-        <div className="tm-month-tone">
-          <span className="tm-month-tone-label">{t("panel.stats.month.toneLabel", { defaultValue: "角色语气" })}</span>
-          {toneEntries.map(([label, count]) => (
-            <span key={label} className="tm-month-tone-item">
-              {t(toneLabelKey(label) || "panel.stats.tone.neutral", { defaultValue: label })}
-              <span className="tm-month-tone-count">×{count}</span>
-            </span>
-          ))}
-          {valence !== null ? (
-            <span className="tm-month-tone-item">
-              <span className="tm-month-tone-dot" style={{ background: moodDotColor(valence) }} />
-              {valenceWord}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
 
       {/* 本月声音：她当月写过的最长一条手记（原话摘录，不改写） */}
       {m.voice && m.voice.entry ? (

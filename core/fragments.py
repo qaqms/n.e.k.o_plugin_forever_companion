@@ -54,11 +54,10 @@ def fabricate_demo_diary(count: int = 24, *, now: datetime | None = None) -> lis
         ts = (current - timedelta(hours=(count - i - 1) * 8)).isoformat(timespec="seconds")
         if i % 2 == 0:
             mood, text = notes[(i // 2) % len(notes)]
-            item = {"ts": ts, "source": "self", "phase": "follicular", "mood": mood,
-                    "entry": text}
+            item = {"ts": ts, "source": "self", "mood": mood, "entry": text}
         else:
             kind, quote, note = fragments[(i // 2) % len(fragments)]
-            item = fragment_record(ts, "follicular", {
+            item = fragment_record(ts, {
                 "kind": kind, "quote": quote,
                 "note": note, "confidence": 0.95,
             })
@@ -216,7 +215,7 @@ def quote_grounded(quote: Any, source: Any) -> bool:
 
 
 def fragment_record(
-    ts_iso: str, phase: str, parsed: JsonObject, *, supersedes: str = ""
+    ts_iso: str, parsed: JsonObject, *, supersedes: str = ""
 ) -> JsonObject:
     """解析结果 → 时光日记时间线条目（source=auto，quote/note 截断到记录上限）。
 
@@ -228,7 +227,6 @@ def fragment_record(
     record = {
         "ts": ts_iso,
         "source": "auto",
-        "phase": phase,
         "kind": str(parsed["kind"]),
         "quote": str(parsed["quote"])[:_FRAGMENT_QUOTE_MAX_CHARS],
         "note": str(parsed.get("note") or "")[:_FRAGMENT_NOTE_MAX_CHARS],

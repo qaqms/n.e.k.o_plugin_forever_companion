@@ -4,7 +4,7 @@ import { TmSelect, TmSwitch } from "./tmswitch"
 import type { HostedAction, HostedApi } from "@neko/plugin-ui"
 import { BackupPanel } from "./backup"
 import type { FormValues, LanlanItem, TFunc } from "./types"
-import { lanlanPhaseLabel, moodBadgeTone, navigateTabs } from "./utils"
+import { navigateTabs } from "./utils"
 
 export function ManagePane(props: {
   t: TFunc
@@ -26,6 +26,8 @@ export function ManagePane(props: {
   backupDisabled: boolean
   onRestored: () => Promise<void>
   children?: any
+  // 「通用」分区里的功能设置卡（状态提示 / 模型通道，1.5.0 从周期页、情绪页迁来）
+  generalChildren?: any
   // 页面底部的吸底保存条由 panel.tsx 注入（放在最后一张卡之后，与其它设置页同位；
   // 危险区与角色名单是"点了即生效"的区，不该被保存条压在下面）
   footer?: any
@@ -76,7 +78,7 @@ export function ManagePane(props: {
         <div className="tm-derived">
           {t("panel.settings.sectionGlobalHint", { defaultValue: "以下设置对所有角色生效" })}
         </div>
-        <Field label={t("panel.settings.timezone", { defaultValue: "时区" })} help={t("panel.settings.timezoneHelp", { defaultValue: "周期与日历按此时区计算；默认自动跟随系统" })}>
+        <Field label={t("panel.settings.timezone", { defaultValue: "时区" })} help={t("panel.settings.timezoneHelp", { defaultValue: "日记、统计与提醒按此时区计算日期；默认自动跟随系统" })}>
           <TmSelect label={t("panel.settings.timezone", { defaultValue: "时区" })} value={form.timezone} options={timezoneOptions} onChange={(v: string) => updateForm({ timezone: v })} />
         </Field>
         {onReopenGuide ? (
@@ -94,6 +96,7 @@ export function ManagePane(props: {
           </div>
         </details>
       </section>
+      {props.generalChildren}
       </div>
 
       <div id="tm-settings-data" role="tabpanel" aria-labelledby="tm-settings-tab-data"
@@ -106,7 +109,6 @@ export function ManagePane(props: {
             {lanlanList.map((item) => {
               const name = String(item.name || "")
               const isCurrent = name !== "" && name === lanlan
-              const phaseText = lanlanPhaseLabel(t, item.phase)
               return (
                 <div key={name} className="tm-lanlan-row" data-orphan={item.orphan ? "1" : null}>
                   <span className="tm-lanlan-name">{name}</span>
@@ -117,11 +119,7 @@ export function ManagePane(props: {
                     {item.enabled === false
                       ? t("panel.lanlan.stateOff", { defaultValue: "已关闭" })
                       : t("panel.lanlan.stateOn", { defaultValue: "已开启" })}
-                    {phaseText ? ` · ${phaseText}` : ""}
                   </span>
-                  {item.mood_active ? (
-                    <StatusBadge tone={moodBadgeTone(item.mood_action)} label={t("panel.lanlan.moodActive", { defaultValue: "情绪中" })} />
-                  ) : null}
                   {item.orphan ? (
                     <>
                       <StatusBadge tone="danger" label={t("panel.lanlan.orphan", { defaultValue: "角色卡已删除" })} />

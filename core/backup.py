@@ -31,6 +31,23 @@ CONFIG_SECTIONS = (
     "stats", "birthday", "capabilities", "emotion_sense",
 )
 
+# 1.5.0 起 [tide] 段不再出厂周期相关键（周期移除）。旧版备份的 settings.tide 覆盖层
+# 里仍可能带着它们：校验时按这张表补进 schema，旧备份照常可读可恢复（恢复后这些键
+# 只是躺在覆盖层里不再被读取）。
+_PHASE_TEXT = {"prompt": "", "time_morning": "", "time_afternoon": "", "time_night": "", "mood_note": ""}
+LEGACY_TIDE_DEFAULTS = {
+    "anchor_date": "",
+    "auto_derive": True,
+    "cycle_length": 28,
+    "period_length": 5,
+    "ovulation_day": 14,
+    "ovulation_window": 3,
+    "advance_days": 0,
+    "phase_openers": True,
+    "forbidden_words": [],
+    "phases": {name: dict(_PHASE_TEXT) for name in ("menstrual", "follicular", "ovulatory", "luteal")},
+}
+
 
 class BackupError(ValueError):
     def __init__(self, code: str):

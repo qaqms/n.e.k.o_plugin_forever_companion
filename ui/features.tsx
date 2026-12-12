@@ -16,7 +16,7 @@ import type { CapabilitiesPayload, CapItem, TFunc } from "./types"
 import { CapIntroView, LLM_BADGES } from "./capintro"
 import type { CapIntroPayload } from "./capintro"
 
-const GROUP_ORDER = ["rhythm", "mood", "diary"]
+const GROUP_ORDER = ["rhythm", "diary"]
 
 export function FeaturesPane(props: {
   t: TFunc
@@ -103,7 +103,7 @@ export function FeaturesPane(props: {
         <Alert
           tone="warning"
           message={t("panel.features.masterBanner", {
-            defaultValue: "当前角色的模拟总开关未开启。以下功能暂不生效，但会保留你的开关设置。",
+            defaultValue: "当前角色的插件总开关未开启。以下功能暂不生效，但会保留你的开关设置。",
           })}
         />
       ) : null}

@@ -58,6 +58,12 @@ _MILESTONE_EVENT_FIELDS = {
     "first_diary": "first_diary",
     "first_journal": "first_journal",
     "first_review": "first_review",
+    # 「状态」模块的里程碑：首次到达一/二/三档、开窍、路线已定（core/bond.py 的 reached 列表）
+    "bond_tier1": "bond_tier1",
+    "bond_tier2": "bond_tier2",
+    "bond_tier3": "bond_tier3",
+    "bond_awaken": "bond_awaken",
+    "bond_locked": "bond_locked",
 }
 
 

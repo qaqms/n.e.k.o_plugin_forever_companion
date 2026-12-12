@@ -159,11 +159,10 @@ def test_parse_capture_false_has_no_relation_fields() -> None:
 def test_fragment_record_truncates() -> None:
     record = fragment_record(
         "2026-08-29T10:00:00+00:00",
-        "menstrual",
         {"kind": "overstep", "quote": "滚" * 100, "note": "骂" * 100, "confidence": 0.8},
     )
     assert record["source"] == "auto"
-    assert record["phase"] == "menstrual"
+    assert "phase" not in record  # 1.5.0 起周期移除，不再记阶段
     # 截断上限 60（state.py _FRAGMENT_QUOTE_MAX_CHARS/_FRAGMENT_NOTE_MAX_CHARS）
     assert len(record["quote"]) == 60
     assert len(record["note"]) == 60
@@ -213,7 +212,6 @@ def test_fragment_record_starts_active() -> None:
     """新落盘的碎片一律是现行事实。"""
     record = fragment_record(
         "2026-10-24T10:00:00+00:00",
-        "follicular",
         {"kind": "like", "quote": "喜欢下雨", "note": "", "confidence": 0.8},
     )
     assert record["status"] == "active"
@@ -380,24 +378,6 @@ def test_capture_below_confidence_drops(plugin_factory) -> None:
     shard.last_fragment_marker = "1:old"
     assert run(p._maybe_capture_fragments("default", shard)) is False
     assert shard.diary == []
-
-
-def test_capture_nudge_during_fight(plugin_factory) -> None:
-    p = plugin_factory()
-    shard = _setup_capture(
-        p,
-        '{"capture": true, "kind": "overstep", "quote": "滚开 别烦我", "note": "凶我", "confidence": 0.9}',
-        user_text="滚开，别烦我",
-    )
-    shard.last_fragment_marker = "1:old"
-    # 情绪风暴生效中（非限时校验：expires_at=0 视为不校验到期）
-    shard.mood.action = "storm_surge"
-    shard.mood.started_at = time.time()
-    shard.mood.expires_at = time.time() + 600
-    assert run(p._maybe_capture_fragments("default", shard)) is True
-    pushes = [item for item in p._pushed if "fragment_nudge" in str(item.get("coalesce_key"))]
-    assert len(pushes) == 1
-    assert "滚开 别烦我" in pushes[0]["parts"][0]["text"]
 
 
 def test_capture_no_nudge_when_calm(plugin_factory) -> None:
@@ -873,15 +853,22 @@ def test_tool_write_journal_rejects_all_empty(plugin_factory) -> None:
     assert hasattr(result, "error")
 
 
-def test_tool_mood_disabled_rejects(plugin_factory) -> None:
-    p = plugin_factory(mood_extra={"enabled": False})
+def test_tools_rejected_when_master_off(plugin_factory) -> None:
+    p = plugin_factory({"enabled": False})
     result = run(p.tool_recall_fragments())
     assert hasattr(result, "error")
     result2 = run(p.tool_write_journal(events="x"))
     assert hasattr(result2, "error")
 
 
-# ---------- 与语气感知的水位隔离（1.5.1：真机翻车回归）----------
+def test_parked_mood_config_does_not_block_diary_tools(plugin_factory) -> None:
+    """1.5.0：[mood].enabled 已停用，不再挡日记与片段工具。"""
+    p = plugin_factory(mood_extra={"enabled": False})
+    assert not hasattr(run(p.tool_recall_fragments()), "error")
+    assert not hasattr(run(p.tool_write_journal(events="今天去散步了")), "error")
+
+
+# ---------- 与其他轮询方的水位隔离（真机翻车回归）----------
 
 
 def test_capture_still_gets_turn_after_tone_advanced_watermark(plugin_factory) -> None:
@@ -915,7 +902,7 @@ def test_capture_still_gets_turn_after_tone_advanced_watermark(plugin_factory) -
             {"type": "ai", "data": {"content": "记住啦"}},
         ]}
 
-    p._emotion_sense._http = fake_recent_http
+    p._recent_turns._http = fake_recent_http
 
     # 首趟只建基线（不分析历史）
     assert run(p._maybe_capture_fragments("default", shard)) is False

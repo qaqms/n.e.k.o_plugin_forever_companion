@@ -42,6 +42,9 @@ class _SlowHost:
 
 
 def _activate(p, lanlan="YUI", action="ebb_tide"):
+    """1.5.0 起情绪系统停用、_mood_active_lanlans 恒为空；主动搭话暂停/恢复的水位机制
+    仍保留（升级时还原 1.4.8 留下的暂停态，接回情绪时复用），这里按 shard 情绪现算驱动它。"""
+    p._mood_active_lanlans = lambda: [n for n in p._lanlan_index if p._get_shard(n).mood.action]
     shard = run(p._ensure_shard(lanlan))
     shard.mood.action = action
     shard.mood.started_at = time.time()

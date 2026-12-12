@@ -9,7 +9,7 @@ import { TmSelect } from "./tmswitch"
 import type {
   DiaryItem, JournalPage, JournalPageHeader, JournalArchiveBrief, JournalWrite, ReviewArchiveBrief, ReviewBrief, ReviewEntry, ReviewProgress, TFunc,
 } from "./types"
-import { diaryWriteError, fragmentKindKey, journalTrendKey, navigateTabs, toneLabelKey } from "./utils"
+import { diaryWriteError, fragmentKindKey, navigateTabs } from "./utils"
 
 type CatalogView = { query: string; page: number }
 
@@ -740,7 +740,7 @@ function JournalShelf(props: {
             key={String(no)}
             type="button"
             className="tmb-spine"
-            title={[page.title, shelfTip(t, no, journalRangeLabel(page), t(journalTrendKey(page.mood_avg), { defaultValue: "" }))].filter(Boolean).join(" · ")}
+            title={[page.title, shelfTip(t, no, journalRangeLabel(page))].filter(Boolean).join(" · ")}
             onClick={() => onOpen(no)}
           >
             <span className="tmb-cover-meta">
@@ -749,7 +749,6 @@ function JournalShelf(props: {
             <span className="tmb-cover-title">{diaryHeading(page.title, page.started_at, t)}</span>
             <span className="tmb-cover-excerpt">{excerpt || "--"}</span>
             <span className="tmb-cover-bottom">
-              <span className="tmb-cover-trend"><span className="tm-mood-dot" style={{ background: shelfInk(page.mood_avg) }} />{t(journalTrendKey(page.mood_avg), { defaultValue: "" })}</span>
               {page.legacy ? <span>{t("panel.journal.legacy", { defaultValue: "旧版周记" })}</span> : null}
               <span className="tmb-chevron" aria-hidden="true" />
             </span>
@@ -795,7 +794,6 @@ function JournalBook(props: {
           <h3 className="tmb-reading-title">{diaryTitle}</h3>
           <div className="tmb-reading-meta">
             <span>{journalRangeLabel(page)}</span>
-            <span className="tmb-head-trend"><span className="tm-mood-dot" style={{ background: shelfInk(page.mood_avg) }} />{t(journalTrendKey(page.mood_avg), { defaultValue: "" })}</span>
             {page.legacy ? <span>{t("panel.journal.legacy", { defaultValue: "旧版周记" })}</span> : null}
           </div>
         </div>
@@ -983,17 +981,10 @@ function ReviewBook(props: {
   const paras = splitParas(entry.text)
   const turns = entry.turns === undefined ? "" : String(entry.turns)
   const span = spanShort(entry.span)
-  const selfActions = String(entry.self_action_count ?? 0)
-  // 本卷依据：三项都取自 review_record 的快照字段，缺任一项只缺那一行
-  const toneEntries = Object.entries(entry.tone || {}).filter(([, n]) => Number(n) > 0)
-  const toneParts = toneEntries.map(([label, n]) => {
-    const key = toneLabelKey(label)
-    const word = key ? t(key, { defaultValue: label }) : label
-    return `${word}×${Number(n)}`
-  })
-  const moodAvg = entry.mood_avg === null || entry.mood_avg === undefined || !Number.isFinite(Number(entry.mood_avg)) ? null : Number(entry.mood_avg)
+  // 本卷依据：取自 review_record 的快照字段。1.5.0 起情绪停用，旧卷里的语气分布、
+  // 心情趋势与自主情绪次数不再展示（数据原样保留）
   const quotes = Array.isArray(entry.quotes) ? entry.quotes.filter((q) => String(q && q.quote || "").trim()) : []
-  const hasEvidence = toneParts.length > 0 || moodAvg !== null || quotes.length > 0
+  const hasEvidence = quotes.length > 0
   const diaryTitle = diaryHeading(entry.title, entry.ts, t)
   const composedAt = String(entry.ts || "").replace("T", " ").slice(0, 16) || t("panel.journal.noDate", { defaultValue: "未注明日期" })
   return (
@@ -1019,7 +1010,7 @@ function ReviewBook(props: {
           <aside className="tmb-file-aside">
             <div className="tmb-file-sign"><span className="tmb-seal">{t("panel.review.seal", { defaultValue: "相处小结" })}</span></div>
             <div className="tmb-reading-note">{t("panel.review.hint", { defaultValue: "后台模型整理的相处记录，仅供回顾，不是对你的评分。" })}</div>
-            {hasEvidence || entry.self_action_count !== undefined || entry.turns !== undefined ? (
+            {hasEvidence || entry.turns !== undefined ? (
               <details className="tmb-reference">
                 <summary>{t("panel.review.evidence", { defaultValue: "参考素材" })}</summary>
               <div className="tmb-evidence">
@@ -1027,26 +1018,6 @@ function ReviewBook(props: {
                   <div className="tmb-evidence-line">
                     <span className="tmb-evidence-label">{t("panel.review.fieldTurns", { defaultValue: "互动轮数" })}</span>
                     <span className="tmb-evidence-value">{turns}</span>
-                  </div>
-                ) : null}
-                {entry.self_action_count !== undefined ? (
-                  <div className="tmb-evidence-line">
-                    <span className="tmb-evidence-label">{t("panel.review.fieldSelfActions", { defaultValue: "自主情绪次数" })}</span>
-                    <span className="tmb-evidence-value">{selfActions}</span>
-                  </div>
-                ) : null}
-                {toneParts.length ? (
-                  <div className="tmb-evidence-line">
-                    <span className="tmb-evidence-label">{t("panel.review.evidenceTone", { defaultValue: "语气分布" })}</span>
-                    <span className="tmb-evidence-value">{toneParts.join(" · ")}</span>
-                  </div>
-                ) : null}
-                {moodAvg !== null ? (
-                  <div className="tmb-evidence-line">
-                    <span className="tmb-evidence-label">{t("panel.review.evidenceMood", { defaultValue: "心情趋势" })}</span>
-                    <span className="tmb-evidence-value">
-                      {t(journalTrendKey(moodAvg), { defaultValue: "" })}（{moodAvg >= 0 ? "+" : ""}{moodAvg.toFixed(2)}）
-                    </span>
                   </div>
                 ) : null}
                 {quotes.map((q, qi) => (
@@ -1123,17 +1094,6 @@ function splitParas(text?: string): string[] {
   return out
 }
 
-// 心情仅改变小圆点的浅蓝浓淡，正文与目录底色保持统一。
-function shelfInk(mood?: number | null): string {
-  if (mood === null || mood === undefined || !Number.isFinite(mood)) return "rgb(174, 196, 211)"
-  const v = Math.max(-1, Math.min(1, mood))
-  const to = v < 0 ? [132, 155, 176] : [92, 169, 215]
-  const zero = [174, 196, 211]
-  const ratio = Math.min(1, Math.abs(v) / 0.85)
-  const mix = (i: number) => Math.round(zero[i] + (to[i] - zero[i]) * ratio)
-  return `rgb(${mix(0)}, ${mix(1)}, ${mix(2)})`
-}
-
 function diaryExcerpt(text?: string): string {
   return splitSections(text).map((section) => section.paras.join(" ")).join(" ").slice(0, 120)
 }
@@ -1146,10 +1106,9 @@ function spanShort(span?: string): string {
 
 // 悬停说明（个人日记）：第 N 页 · 日期区间 · 她的心情
 // 这里的 N 是 page_no（全书累计页码，与页眉同一个数），永不重编
-function shelfTip(t: TFunc, no: number, range: string, trend: string): string {
+function shelfTip(t: TFunc, no: number, range: string): string {
   const parts: string[] = no ? [t("panel.journal.diaryNo", { defaultValue: "日记 #{n}" }).replace("{n}", String(no))] : []
   if (range) parts.push(range)
-  if (trend) parts.push(trend)
   return parts.join(" · ")
 }
 

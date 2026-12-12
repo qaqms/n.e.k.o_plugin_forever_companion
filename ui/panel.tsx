@@ -1,5 +1,5 @@
 // 永远的陪伴面板入口：context 轮询、动作处理、Tab 导航与各页组装
-// 顶级页签：日历 / 周期 / 注入 / 情绪（情绪系统+语气感知）/ 手记 / 管理（危险区+角色名单）
+// 顶级页签：总览 / 状态 / 日记 / 时光 / 功能 / 设置（1.5.0 起日历、周期与情绪页移除；1.6.0 加「状态」）
 import {
   Alert,
   Fragment,
@@ -10,7 +10,6 @@ import { useConfirm, useEffect, useLocalState, useRef, useState, useToast } from
 import type { HostedAction, PluginSurfaceProps } from "@neko/plugin-ui"
 import type { Appearance, FormValues, GalleryItem, MediaStorage, Settings, State } from "./types"
 import {
-  DATE_RE,
   appearanceEquals,
   appearanceVars,
   bgLayerStyle,
@@ -25,14 +24,10 @@ import { DEFAULT_THEME_COLORS, readWallpaperTheme, themeColorVars } from "./them
 import type { ThemeColors } from "./theme"
 import { StatusBar } from "./statusbar"
 import { OverviewPane } from "./overview"
-import { CalendarPane } from "./calendar"
 import {
   ChannelSettingsCard,
-  CycleSettingsCard,
   DiarySettingsCard,
-  EmotionSenseSettingsCard,
   InjectSettingsCard,
-  MoodSettingsCard,
 } from "./settings"
 import { SaveBar } from "./savebar"
 import { ManagePane } from "./manage"
@@ -41,6 +36,7 @@ import { FeaturesPane } from "./features"
 import { OnboardingWizard } from "./onboarding"
 import { DiaryPane } from "./diary"
 import { MomentPane } from "./moment"
+import { BOND_STYLES, BondPane, BondSettingsCard } from "./bond"
 import { AppearanceCard } from "./appearance"
 import { useSelectMenu } from "./tmswitch"
 import {
@@ -63,11 +59,10 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   const { state, rawState, staleFrame, frameUsable, hasState, api } = usePanelSnapshot(props)
   props = { ...props, api }
   const status = state.status || {}
-  const mood = state.mood || {}
   const settings = state.settings || {}
   const toast = useToast()
   const confirmDialog = useConfirm()
-  // 默认页签 = 总览；useLocalState 的旧持久化值（0.9.0 前可能是 calendar 等）
+  // 默认页签 = 总览；useLocalState 的旧持久化值（如 1.5.0 前的 calendar/cycle/mood）
   // 会被 VALID_TABS 校验兜回 overview，但初值本身也要指向 overview
   const [tab, setTab] = useLocalState<string>("tide.tab", "overview")
   // 内容区（右侧主页面）滚动条静默化（1.2.9）：默认完全透明看不见，仅两种
@@ -138,10 +133,6 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   const [savingAll, setSavingAll] = useState(false)
   const [journalSubmitting, setJournalSubmitting] = useState(false)
   const [reviewSubmitting, setReviewSubmitting] = useState(false)
-  const [moodEnding, setMoodEnding] = useState(false)
-  const moodEndLock = useRef(false)
-  const currentMoodRef = useRef({ lanlan: state.lanlan, startedAt: mood.started_at })
-  currentMoodRef.current = { lanlan: state.lanlan, startedAt: mood.started_at }
   const journalSubmitLock = useRef(false)
   const reviewSubmitLock = useRef(false)
   // 时光页：相处统计的热力图/月报数据量大，进页时按需拉取（不随 5s 轮询）；
@@ -197,23 +188,9 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   }, [
     state.lanlan,
     backupRevision,
-    settings.auto_derive,
-    settings.cycle_length,
-    settings.period_length,
-    settings.ovulation_day,
-    settings.ovulation_window,
     settings.inject_mode,
     settings.inject_interval_n,
-    settings.phase_openers,
     settings.timezone,
-    settings.mood_enabled,
-    settings.default_action_minutes,
-    settings.emotion_sense_enabled,
-    settings.tone_min_interval_sec,
-    settings.tone_check_rate,
-    settings.tone_phase_sensitivity_enabled,
-    settings.tone_phase_sensitivity,
-    settings.tone_slot,
     settings.fragments_enabled,
     settings.fragments_slot,
     settings.fragments_mode,
@@ -795,11 +772,8 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   }
 
   const updateSettingsAction = actions.find((a) => a.id === "update_settings") as HostedAction | undefined
-  const setAnchor = actions.find((a) => a.id === "set_anchor") as HostedAction | undefined
-  const advance = actions.find((a) => a.id === "advance_days") as HostedAction | undefined
   const toggle = actions.find((a) => a.id === "toggle") as HostedAction | undefined
   const resetAll = actions.find((a) => a.id === "reset_all") as HostedAction | undefined
-  const liftMoodAction = actions.find((a) => a.id === "lift_mood") as HostedAction | undefined
   const pruneLanlan = actions.find((a) => a.id === "prune_lanlan") as HostedAction | undefined
 
   // kit 的 useConfirm 默认按钮文案是英文 Confirm/Cancel，必须显式传本地化文案
@@ -821,15 +795,12 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   const settingsDirty = Object.keys(dirty).length > 0
   const appearanceDirty = !appearanceEquals(draftAp, savedAp)
 
-  // 设置落盘（周期/注入/情绪/日记/通用同一入口）。
+  // 设置落盘（注入/通道/日记/通用同一入口）。
   async function postSettings() {
     // 一个都没改：不发这一趟，更不写存档（写了就等于替用户把出厂默认钉死）
     if (!settingsDirty) return
     if (!updateSettingsAction) {
       throw new Error(t("panel.errors.actionUnavailable", { defaultValue: "操作不可用（插件可能未运行）" }))
-    }
-    if (!DATE_RE.test(String(state.anchor_date || ""))) {
-      throw new Error(t("panel.errors.setAnchorFirst", { defaultValue: "请先设置周期起点，再开启模拟" }))
     }
     const result = unwrapCallResult(await props.api.call("update_settings", dirty))
     // 用入口返回的最新快照立即回填表单，不依赖 context 重取
@@ -857,7 +828,7 @@ export default function Panel(props: PluginSurfaceProps<State>) {
 
   // 设置页的统一保存（1.3.2）：这页既能改通用设置、又能改面板外观，
   // 而外观卡不再有自家保存钮——一趟把两摊待存内容都落盘。
-  // 两半各自独立成败：设置被锚点闸挡下时外观照样存住（卡内读数随之转"已同步"）；
+  // 两半各自独立成败：设置保存失败时外观照样存住（卡内读数随之转"已同步"）；
   // 外观没动过就不发第二趟，省一次无谓写盘。失败只报第一条（两半同因居多），
   // 没存住的那半由各自的可见状态兜底：表单未回填、外观读数仍亮着"有未保存的调整"
   async function saveSettingsPage() {
@@ -899,8 +870,8 @@ export default function Panel(props: PluginSurfaceProps<State>) {
     const turningOff = status.enabled !== false
     const expectedLanlan = state.lanlan || ""
     const ok = await confirmDialog({
-      title: turningOff ? t("panel.turnOff", { defaultValue: "关闭模拟" }) : t("panel.turnOn", { defaultValue: "开启模拟" }),
-      message: t("actions.toggle.confirm", { defaultValue: "确定切换模拟总开关吗？" }),
+      title: turningOff ? t("panel.turnOff", { defaultValue: "关闭插件" }) : t("panel.turnOn", { defaultValue: "开启插件" }),
+      message: t("actions.toggle.confirm", { defaultValue: "确定切换插件总开关吗？" }),
       tone: turningOff ? "warning" : "primary",
       ...confirmLabels,
     })
@@ -1147,35 +1118,6 @@ export default function Panel(props: PluginSurfaceProps<State>) {
     else toast.error(diaryWriteError(result, t))
   }, [state.journal_write && state.journal_write.last_result && state.journal_write.last_result.ts, state.lanlan])
 
-  async function onEndMood() {
-    if (moodEndLock.current || !mood.active || !liftMoodAction) return
-    moodEndLock.current = true
-    const expected = { ...currentMoodRef.current }
-    try {
-      const ok = await confirmDialog({
-        title: t("actions.liftMood.label", { defaultValue: "结束当前状态" }),
-        message: t("actions.liftMood.confirm", { defaultValue: "结束当前角色的情绪工具状态？心情观察与变化记录会保留，这不代表角色已经释怀。" }),
-        ...confirmLabels,
-      })
-      if (!ok) return
-      if (expected.lanlan !== currentMoodRef.current.lanlan || expected.startedAt !== currentMoodRef.current.startedAt) {
-        toast.error(t("panel.errors.moodChanged", { defaultValue: "角色或情绪状态已变化，请查看最新状态后重试。" }))
-        return
-      }
-      setMoodEnding(true)
-      await props.api.call("lift_mood", {
-        expected_lanlan: expected.lanlan,
-        expected_started_at: expected.startedAt,
-      })
-      await props.api.refresh()
-    } catch (err) {
-      toast.error(errorText(err, t))
-    } finally {
-      setMoodEnding(false)
-      moodEndLock.current = false
-    }
-  }
-
   // 确认文案与后端 action 共用翻译，错误码经 errorText 展示。
   async function onResetAll() {
     if (resetLock.current) return
@@ -1184,7 +1126,7 @@ export default function Panel(props: PluginSurfaceProps<State>) {
     try {
       const ok = await confirmDialog({
         title: t("actions.reset.label", { defaultValue: "重置状态与记录" }),
-        message: t("actions.reset.confirm", { defaultValue: "确定清空当前角色的状态与记录吗？快进天数、情绪状态、三本日记（时光日记、个人日记、我的日记）、全部归档、累计素材和相处统计都会清空，待写任务会取消，且无法恢复。模拟开关恢复默认设置；周期起点、参数、全局设置、壁纸和其他角色的数据保留。" }),
+        message: t("actions.reset.confirm", { defaultValue: "确定清空当前角色的状态与记录吗？三本日记（时光日记、个人日记、我的日记）、全部归档、累计素材、相处统计和已停用的情绪记录都会清空，待写任务会取消，且无法恢复。插件开关恢复默认设置；全局设置、壁纸和其他角色的数据保留。" }),
         tone: "danger",
         ...confirmLabels,
       })
@@ -1200,6 +1142,41 @@ export default function Panel(props: PluginSurfaceProps<State>) {
       setResetting(false)
       resetLock.current = false
     }
+  }
+
+  // 「状态」页（1.6.0）：路线选择 / 清空记录 / 重置状态，都按确认时看到的角色核对
+  const [bondBusy, setBondBusy] = useState(false)
+  const bondLock = useRef(false)
+  async function runBond(entry: string, args: Record<string, any>, done: string, ask?: { title: string; message: string }) {
+    if (bondLock.current) return
+    bondLock.current = true
+    try {
+      if (ask) {
+        const ok = await confirmDialog({ title: ask.title, message: ask.message, tone: "danger", ...confirmLabels })
+        if (!ok) return
+      }
+      setBondBusy(true)
+      unwrapCallResult(await props.api.call(entry, { ...args, expected_lanlan: state.lanlan || "" }))
+      await props.api.refresh()
+      toast.success(done)
+    } catch (err) {
+      toast.error(errorText(err, t))
+    } finally {
+      setBondBusy(false)
+      bondLock.current = false
+    }
+  }
+  function onSetBondRoute(route: string) {
+    void runBond("bond_set_route", { route }, t("panel.bond.routeSaved", { defaultValue: "路线已更新" }))
+  }
+  function onClearBondLog() {
+    void runBond("bond_clear_log", {}, t("panel.bond.logCleared", { defaultValue: "记录已清空" }))
+  }
+  function onResetBond() {
+    void runBond("bond_reset", {}, t("panel.bond.resetDone", { defaultValue: "状态已重置" }), {
+      title: t("actions.bond_reset.label", { defaultValue: "重置状态" }),
+      message: t("panel.bond.resetConfirm", { defaultValue: "确定把当前角色的状态恢复到「正常 · 自然发展」吗？回忆、最近变化和路线选择都会清空，且无法恢复。日记、相处统计和其他角色不受影响。" }),
+    })
   }
 
   async function onLoadStats(month?: string, year?: string) {
@@ -1317,37 +1294,6 @@ export default function Panel(props: PluginSurfaceProps<State>) {
     }
   }
 
-  async function onSetAnchor(date: string): Promise<boolean> {
-    if (!setAnchor) return false
-    const ok = await confirmDialog({
-      title: t("actions.set_anchor.label", { defaultValue: "设置周期起点" }),
-      message: t("actions.set_anchor.confirm", { defaultValue: "确定设置新的周期起点吗？快进天数会清零，并重新计算当前阶段。" }),
-      tone: "warning",
-      ...confirmLabels,
-    })
-    if (!ok) return false
-    try {
-      await props.api.call("set_anchor", { date })
-      await props.api.refresh()
-      toast.success(t("panel.messages.anchorSet", { defaultValue: "潮汐首日已更新" }))
-      return true
-    } catch (err) {
-      toast.error(errorText(err, t))
-      return false
-    }
-  }
-
-  async function onAdvance() {
-    if (!advance) return
-    try {
-      await props.api.call("advance_days", { days: 1 })
-      await props.api.refresh()
-      toast.success(t("panel.messages.advanced", { defaultValue: "已快进一天" }))
-    } catch (err) {
-      toast.error(errorText(err, t))
-    }
-  }
-
   // 生日设置卡保存（1.3.1）：复用 update_settings 定向写生日字段（空串 = 清除休眠）；
   // 非法日期由后端发码、errorText 翻译
   async function onSetBirthday(date: string, keepDiary: boolean): Promise<boolean> {
@@ -1366,7 +1312,7 @@ export default function Panel(props: PluginSurfaceProps<State>) {
     }
   }
 
-  const VALID_TABS = ["overview", "calendar", "diary", "moment", "mood", "features", "cycle", "settings"]
+  const VALID_TABS = ["overview", "bond", "diary", "moment", "features", "settings"]
   const activeTab = VALID_TABS.indexOf(tab) >= 0 ? tab : "overview"
   useEffect(() => {
     if (contentRef.current) contentRef.current.scrollTop = 0
@@ -1378,12 +1324,10 @@ export default function Panel(props: PluginSurfaceProps<State>) {
   // 页签图标用纯 CSS 线框图标（hosted 运行时不支持 SVG，也不用 emoji）
   const tabs = [
     { id: "overview", label: t("panel.tab.overview", { defaultValue: "总览" }) },
-    { id: "calendar", label: t("panel.tab.calendar", { defaultValue: "日历" }) },
+    { id: "bond", label: t("panel.tab.bond", { defaultValue: "状态" }) },
     { id: "diary", label: t("panel.tab.diary", { defaultValue: "日记" }) },
     { id: "moment", label: t("panel.tab.moment", { defaultValue: "时光" }) },
-    { id: "mood", label: t("panel.tab.mood", { defaultValue: "情绪" }) },
     { id: "features", label: t("panel.tab.features", { defaultValue: "功能" }) },
-    { id: "cycle", label: t("panel.tab.cycle", { defaultValue: "周期" }) },
     { id: "settings", label: t("panel.tab.settings", { defaultValue: "设置" }) },
   ]
 
@@ -1418,6 +1362,7 @@ export default function Panel(props: PluginSurfaceProps<State>) {
       <div key="root" className="tm-appearance-root" style={rootStyle}>
       <style key="styles">{PANEL_STYLES}</style>
       <style key="demo-styles">{CAPDEMO_STYLES}</style>
+      <style key="bond-styles">{BOND_STYLES}</style>
       <style key="select-styles">{SELECT_STYLES}</style>
 
       {bgDataUrl ? (
@@ -1436,14 +1381,11 @@ export default function Panel(props: PluginSurfaceProps<State>) {
       <StatusBar
         t={t}
         status={status}
-        mood={mood}
         lanlan={state.lanlan}
         canToggle={!!toggle}
         onToggle={onToggle}
         onGotoOverview={() => setTab("overview")}
         showOffHint={status.enabled === false}
-        showMoodHint={mood.system_enabled === false}
-        onGotoMood={() => setTab("mood")}
       />
 
       {staleFrame ? (
@@ -1492,64 +1434,29 @@ export default function Panel(props: PluginSurfaceProps<State>) {
             <OverviewPane
               t={t}
               status={status}
-              mood={mood}
-              settings={settings}
               lanlan={state.lanlan}
               diaryTotal={state.diary_total || 0}
               fragmentTotal={state.fragment_total || 0}
               journalIndex={state.journal_index || []}
               reviewBrief={state.review_brief}
               weekActivity={state.week_activity}
+              bond={state.bond}
               onboarding={state.onboarding}
               canEnable={!!toggle}
               onEnable={onToggle}
               onGoto={(id: string) => setTab(id)}
             />
           ) : null}
-          {activeTab === "calendar" ? (
-            <CalendarPane
-              key={state.lanlan || ""}
+          {activeTab === "bond" ? (
+            <BondPane
               t={t}
-              calendar={state.calendar}
-              anchorDate={state.anchor_date}
-              advanceDays={state.advance_days}
+              bond={state.bond}
               lanlan={state.lanlan}
-              canSetAnchor={!!setAnchor}
-              canAdvance={!!advance}
-              onSetAnchor={onSetAnchor}
-              onAdvance={onAdvance}
+              busy={bondBusy}
+              onSetRoute={onSetBondRoute}
+              onClearLog={onClearBondLog}
+              onGoto={(id: string) => setTab(id)}
             />
-          ) : null}
-          {activeTab === "cycle" ? (
-            <div className="tm-pane">
-              {!state.anchor_date ? (
-                <Alert tone="warning" message={t("panel.errors.setAnchorFirst", { defaultValue: "请先设置周期起点，再开启模拟" })} />
-              ) : null}
-              <CycleSettingsCard t={t} settings={settings} form={form} updateForm={updateForm} lanlan={state.lanlan} />
-              <InjectSettingsCard t={t} form={form} updateForm={updateForm} />
-              <SaveBar t={t} canSave={!!updateSettingsAction && settingsDirty} onSave={saveSettings} />
-            </div>
-          ) : null}
-          {activeTab === "mood" ? (
-            <div className="tm-pane">
-              <MoodSettingsCard
-                key={state.lanlan || ""}
-                t={t} form={form} updateForm={updateForm}
-                mood={mood} enabled={status.enabled !== false}
-                canEnd={!!liftMoodAction} ending={moodEnding}
-                onEnd={onEndMood}
-              />
-              <EmotionSenseSettingsCard t={t} form={form} updateForm={updateForm} />
-              <ChannelSettingsCard
-                t={t}
-                form={form}
-                updateForm={updateForm}
-                toneSlotOptions={state.tone_slot_options}
-                channelStatus={state.channel_status}
-                agentUsage={state.agent_tier_usage}
-              />
-              <SaveBar t={t} canSave={!!updateSettingsAction && settingsDirty} onSave={saveSettings} />
-            </div>
           ) : null}
           {activeTab === "diary" ? (
             <DiaryPane
@@ -1636,6 +1543,28 @@ export default function Panel(props: PluginSurfaceProps<State>) {
               backupDisabled={savingAll || apBusy || journalSubmitting || reviewSubmitting || resetting}
               onRestored={onBackupRestored}
               footer={<SaveBar t={t} canSave={!!updateSettingsAction && (settingsDirty || appearanceDirty)} saving={savingAll} onSave={saveSettingsPage} />}
+              generalChildren={(
+                <>
+                  <InjectSettingsCard t={t} form={form} updateForm={updateForm} />
+                  <ChannelSettingsCard
+                    t={t}
+                    form={form}
+                    updateForm={updateForm}
+                    toneSlotOptions={state.tone_slot_options}
+                    channelStatus={state.channel_status}
+                    agentUsage={state.agent_tier_usage}
+                  />
+                  <BondSettingsCard
+                    t={t}
+                    form={form}
+                    updateForm={updateForm}
+                    bond={state.bond}
+                    canReset={!!state.bond}
+                    resetting={bondBusy}
+                    onReset={onResetBond}
+                  />
+                </>
+              )}
             >
               <AppearanceCard
                 key={`appearance-${mediaReset}`}

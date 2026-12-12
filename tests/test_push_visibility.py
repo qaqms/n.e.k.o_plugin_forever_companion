@@ -135,31 +135,12 @@ def scan_source(source: str) -> tuple[int, list[tuple[int, str]]]:
     return calls, sorted(set(problems))
 
 
-# ---------- ①② 行为门：真跑这两条链路 ----------
+# ---------- ①② 行为门：真跑推送链路 ----------
 
 
-def test_phase_opener_push_is_hidden_yet_takes_turn(plugin_factory_full):
-    def run(coro):
-        import asyncio
-
-        return asyncio.run(coro)
-
-    p = plugin_factory_full()
-    run(p.startup())
-    lanlan = run(p._resolve_current_lanlan())
-    shard = run(p._ensure_shard(lanlan))
-    state = p._current_phase_state()
-    shard.cycle["phase_seen"] = ""  # 造"刚进入新阶段"
-    assert run(p._maybe_phase_opener(state, lanlan, shard)) is True
-    pushes = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.phase_opener"]
-    assert len(pushes) == 1, f"应恰递一条开场白，实得 {len(pushes)}"
-    # 上屏面必须为空，而起轮照旧（respond）
-    assert pushes[0]["visibility"] == [], f"开场白 visibility 泄漏: {pushes[0]['visibility']}"
-    assert pushes[0]["ai_behavior"] == "respond"
-    assert "不要复述本句" in pushes[0]["parts"][0]["text"]
-
-
-def test_expiry_notice_is_hidden_without_starting_a_turn(plugin_factory_full):
+def test_activity_context_push_is_hidden_and_passive(plugin_factory_full):
+    """1.5.0 注入只剩活动感知：上屏面必须为空，且只读不起轮（read）。
+    （原阶段开场白 / 情绪恢复台词两条行为门随周期移除、情绪停用下架。）"""
     import asyncio
 
     def run(coro):
@@ -168,12 +149,14 @@ def test_expiry_notice_is_hidden_without_starting_a_turn(plugin_factory_full):
     p = plugin_factory_full()
     run(p.startup())
     lanlan = run(p._resolve_current_lanlan())
-    run(p._speak_recovery_line("ebb_tide", lanlan))
-    pushes = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.mood_recovered"]
+    shard = run(p._ensure_shard(lanlan))
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
+    assert run(p._inject_now(lanlan, shard))
+    pushes = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.activity_context"]
     assert len(pushes) == 1
-    assert pushes[0]["visibility"] == [], f"恢复台词 visibility 泄漏: {pushes[0]['visibility']}"
+    assert pushes[0]["visibility"] == [], f"活动上下文 visibility 泄漏: {pushes[0]['visibility']}"
     assert pushes[0]["ai_behavior"] == "read"
-    assert "不代表你已经消气" in pushes[0]["parts"][0]["text"]
+    assert pushes[0]["target_lanlan"] == lanlan
 
 
 # ---------- ③ 静态门：全插件源码 ----------

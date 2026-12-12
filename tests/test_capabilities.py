@@ -4,9 +4,7 @@
 - core/capabilities.evaluate_capabilities 纯函数（含依赖链与原因词表）；
 - set_capability 否决/撤否决语义（开不获强行点亮）、持久化往返（caps@<角色>）；
 - 按角色隔离（A 关不影响 B）与全局份 caps@*；
-- 既有闸口的收编等价性（无否决时行为与 1.2.x 一致：总开关/[mood] 配置/
-  上游依赖的三闸矩阵）；
-- 语气感知服务经 cap_enabled 回调接线；
+- 1.5.0 起周期两项下架、情绪两项停用：剩余能力互不依赖，[mood] 配置不再参与判定；
 - 工具显隐高级选项 hide_disabled_tools：温和模式零通知、隐藏模式按
   "所有角色都不生效"摘除、恢复重挂、巡检（_reemit_missing_tools）跳过；
 - prune 清理 caps@ 键。
@@ -34,26 +32,35 @@ def test_evaluate_defaults_all_on_with_master():
 
 
 def test_evaluate_master_off_blocks_everything():
-    from forever_companion.core.capabilities import evaluate_capabilities
+    from forever_companion.core.capabilities import CAPABILITY_SPECS, evaluate_capabilities
 
     states = evaluate_capabilities(False, {}, set())
-    # master off：无上游的根能力报 master_off；带依赖的先被 upstream 挡
-    # （依赖展示优先，根能力本身仍直指 master_off）
-    assert states["whisper"].source == "master_off"
-    assert states["mood_engine"].source == "master_off"
-    assert states["tone_sense"].enabled is False
-    assert states["tone_sense"].blocked_by == ("mood_engine",) or states["tone_sense"].source == "master_off"
+    assert set(states) == set(CAPABILITY_SPECS)
+    assert all(s.source == "master_off" and not s.enabled for s in states.values())
 
 
-def test_evaluate_dependency_chain_upstream_off():
+def test_specs_after_cycle_and_mood_removal():
+    """1.5.0：周期两项（whisper/phase_openers）下架、情绪两项（mood_engine/tone_sense）停用；
+    剩下的能力互不依赖，旧 id 不再登记（用户否决集里的残留自然失效）。"""
+    from forever_companion.core.capabilities import CAPABILITY_SPECS
+
+    assert list(CAPABILITY_SPECS) == [
+        "activity_sense", "anniversary", "birthday", "bond", "notes", "fragments", "journal", "review",
+    ]
+    assert all(spec.depends == () for spec in CAPABILITY_SPECS.values())
+    for gone in ("whisper", "phase_openers", "mood_engine", "tone_sense"):
+        assert gone not in CAPABILITY_SPECS
+    assert {spec.group for spec in CAPABILITY_SPECS.values()} == {"rhythm", "diary"}
+
+
+def test_evaluate_config_off_is_isolated():
     from forever_companion.core.capabilities import evaluate_capabilities
 
-    states = evaluate_capabilities(True, {"mood_engine": False}, set())
-    assert states["mood_engine"].source == "config_off"
-    for dep in ("tone_sense", "fragments", "journal", "review"):
-        assert states[dep].enabled is False
-        assert states[dep].source == "upstream_off"
-        assert states[dep].blocked_by == ("mood_engine",)
+    states = evaluate_capabilities(True, {"fragments": False}, set())
+    assert states["fragments"].source == "config_off"
+    # 没有依赖链：其余能力不受牵连
+    for other in ("notes", "journal", "review", "activity_sense"):
+        assert states[other].enabled is True
 
 
 def test_evaluate_user_veto_beats_config_on():
@@ -63,12 +70,11 @@ def test_evaluate_user_veto_beats_config_on():
     assert states["fragments"].source == "user_off"
 
 
-def test_evaluate_user_veto_and_upstream_reports_upstream():
+def test_evaluate_stale_veto_ids_are_ignored():
     from forever_companion.core.capabilities import evaluate_capabilities
 
-    states = evaluate_capabilities(True, {"mood_engine": False}, {"fragments"})
-    # 上游挡住时如实报上游（用户否决仍在表里，面板经 user_off 字段回显）
-    assert states["fragments"].source == "upstream_off"
+    states = evaluate_capabilities(True, {}, {"mood_engine", "whisper"})
+    assert all(s.enabled for s in states.values())
 
 
 def test_capability_tools_grouping():
@@ -78,15 +84,13 @@ def test_capability_tools_grouping():
         evaluate_capabilities,
     )
 
-    states = evaluate_capabilities(True, {}, {"mood_engine"})
+    states = evaluate_capabilities(True, {}, {"notes", "fragments"})
     on, hideable = capability_tools_for(states)
-    assert "mood_ebb_tide" in hideable
-    assert "mood_journal_write" in hideable and "mood_recall_fragments" in hideable
-    assert on == set()
-    # 声明表覆盖 13 个工具且与装饰器清单一致（12 个情绪/记录工具 + 记忆自检）
+    assert hideable == {"mood_drift_bottle", "mood_recall_fragments", "mood_check_memory"}
+    assert on == {"mood_journal_write"}
+    # 声明表覆盖 4 个工具：手记 + 片段检索 + 记忆自检 + 写日记（情绪工具已随 mood/ 停用）
     all_tools = {t for s in CAPABILITY_SPECS.values() for t in s.tools}
-    assert "mood_check_memory" in all_tools
-    assert len(all_tools) == 13
+    assert all_tools == {"mood_drift_bottle", "mood_recall_fragments", "mood_check_memory", "mood_journal_write"}
 
 
 # ---------- 运行面：判定与收编等价 ----------
@@ -96,44 +100,50 @@ def _boot(plugin_factory_full, **kw):
     return plugin_factory_full(**kw)
 
 
-def test_no_override_matches_legacy_gates(plugin_factory_full):
+def test_no_override_all_gates_on(plugin_factory_full):
     p = _boot(plugin_factory_full)
     run(p._ensure_shard("default"))
-    assert p._mood_enabled() is True  # 总开关开、[mood] 默认开
     assert p._fragments_enabled() is True
     assert p._review_enabled() is True
     assert p._journal_enabled() is True
-    assert p._emotion_sense_enabled() is True
+    assert p._cap_effective("notes") is True
+    assert p._cap_effective("activity_sense") is True
 
 
-def test_mood_config_off_blocks_dependents(plugin_factory_full):
+def test_parked_mood_config_does_not_gate_diaries(plugin_factory_full):
+    """[mood].enabled 已停用：即使关着，日记与片段也照常生效。"""
     p = _boot(plugin_factory_full, mood_extra={"enabled": False})
     run(p._ensure_shard("default"))
-    assert p._mood_enabled() is False
-    assert p._fragments_enabled() is False
-    assert p._review_enabled() is False
-    # 身体轻语不依赖情绪引擎：照旧生效
-    assert p._cap_effective("whisper") is True
-
-
-def test_tone_sense_veto_isolated_from_fragments(plugin_factory_full):
-    p = _boot(plugin_factory_full)
-    run(p.set_capability(capability_id="tone_sense", enabled=False))
-    assert p._emotion_sense_enabled() is False
     assert p._fragments_enabled() is True
-    assert p._mood_enabled() is True
-    # 撤否决回落配置默认
-    run(p.set_capability(capability_id="tone_sense", enabled=True))
-    assert p._emotion_sense_enabled() is True
+    assert p._review_enabled() is True
+    assert p._journal_enabled() is True
+    assert p._cap_effective("notes") is True
+
+
+def test_notes_veto_isolated_from_fragments(plugin_factory_full):
+    p = _boot(plugin_factory_full)
+    run(p.set_capability(capability_id="notes", enabled=False))
+    assert p._cap_effective("notes") is False
+    assert p._fragments_enabled() is True
+    # 手记工具被拒，提示功能未开启
+    from forever_companion import Err
+
+    res = run(p.tool_write_diary(entry="今天很好"))
+    assert isinstance(res, Err)
+    # 撤否决回落默认
+    run(p.set_capability(capability_id="notes", enabled=True))
+    assert p._cap_effective("notes") is True
+    assert not isinstance(run(p.tool_write_diary(entry="今天很好")), Err)
 
 
 def test_enable_cannot_force_past_config_off(plugin_factory_full):
-    p = _boot(plugin_factory_full, mood_extra={"enabled": False})
-    res = run(p.set_capability(capability_id="mood_engine", enabled=True))
+    p = _boot(plugin_factory_full)
+    p._fragments_cfg["enabled"] = False
+    res = run(p.set_capability(capability_id="fragments", enabled=True))
     assert res.value["enabled"] is False
     assert res.value["source"] == "config_off"
     assert res.value["note"] == "reverted_to_default"
-    assert p._mood_enabled() is False
+    assert p._fragments_enabled() is False
 
 
 def test_veto_persist_roundtrip(plugin_factory_full):
@@ -145,7 +155,7 @@ def test_veto_persist_roundtrip(plugin_factory_full):
     p2 = _boot(plugin_factory_full, store_initial=dict(p.store.data))
     run(p2._ensure_shard("default"))
     assert p2._fragments_enabled() is False
-    assert p2._mood_enabled() is True
+    assert p2._review_enabled() is True
 
 
 def test_caps_store_write_failure_surfaces(plugin_factory_full):
@@ -167,11 +177,11 @@ def test_caps_store_write_failure_surfaces(plugin_factory_full):
 def test_per_role_isolation(plugin_factory_full):
     p = _boot(plugin_factory_full)
     run(p._ensure_shard("小灵"))
-    run(p.set_capability(capability_id="mood_engine", enabled=False, lanlan="YUI"))
-    assert p._cap_effective("mood_engine", lanlan="YUI") is False
-    assert p._cap_effective("mood_engine", lanlan="小灵") is True
+    run(p.set_capability(capability_id="notes", enabled=False, lanlan="YUI"))
+    assert p._cap_effective("notes", lanlan="YUI") is False
+    assert p._cap_effective("notes", lanlan="小灵") is True
     # 未知角色（无 shard 数据）也不受他人否决牵连
-    assert p._cap_effective("mood_engine", lanlan="别人") is True
+    assert p._cap_effective("notes", lanlan="别人") is True
 
 
 def test_global_veto_hits_all_roles(plugin_factory_full):
@@ -195,53 +205,43 @@ def test_unknown_capability_rejected(plugin_factory_full):
 
 
 def test_list_capabilities_payload(plugin_factory_full):
-    p = _boot(plugin_factory_full, mood_extra={"enabled": False})
+    p = _boot(plugin_factory_full)
+    p._review_cfg["enabled"] = False
     res = run(p.list_capabilities())
     data = res.value
     assert data["master_enabled"] is True
     by_id = {c["id"]: c for c in data["capabilities"]}
-    assert by_id["mood_engine"]["source"] == "config_off"
-    assert by_id["fragments"]["source"] == "upstream_off"
-    assert by_id["fragments"]["blocked_by"] == ["mood_engine"]
-    assert by_id["whisper"]["enabled"] is True
-    assert "capabilities" in data and len(data["capabilities"]) == 10
+    assert by_id["review"]["source"] == "config_off"
+    assert by_id["fragments"]["enabled"] is True
+    assert not by_id["fragments"].get("blocked_by")
+    assert by_id["activity_sense"]["enabled"] is True
+    assert len(data["capabilities"]) == 8
 
 
-def test_whisper_veto_stops_injection_only(plugin_factory_full):
+def test_activity_veto_stops_injection_only(plugin_factory_full):
     p = _boot(plugin_factory_full)
-    run(p.set_capability(capability_id="whisper", enabled=False))
-    parts = run(p._inject_now("default"))
-    assert parts == []
-    # 情绪/统计链路不受牵连
-    assert p._mood_enabled() is True
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
+    run(p.set_capability(capability_id="activity_sense", enabled=False))
+    assert run(p._build_activity_context_line(p._get_shard("default"))) == ""
+    assert run(p._inject_now("default")) == []
+    # 日记链路不受牵连
+    assert p._journal_enabled() is True
 
 
-def test_journal_veto_keeps_tool_writable(plugin_factory_full):
-    """既有语义：journal 关 = 停递邀请；她自愿调用写日记工具仍被允许（只认情绪闸）。"""
+def test_journal_veto_stops_invites(plugin_factory_full):
+    """journal 关 = 停递邀请。"""
     p = _boot(plugin_factory_full)
     run(p.set_capability(capability_id="journal", enabled=False))
     assert p._journal_enabled() is False
-    assert p._mood_enabled() is True
+    assert p._fragments_enabled() is True
     due, _reason = run(p._maybe_journal_invite("default", p._get_shard("default")))
     assert due is False
 
 
-def test_phase_opener_and_anniversary_veto(plugin_factory_full):
+def test_anniversary_veto(plugin_factory_full):
     p = _boot(plugin_factory_full)
-    run(p.set_capability(capability_id="phase_openers", enabled=False))
     run(p.set_capability(capability_id="anniversary", enabled=False))
-    state = p._current_phase_state()
-    assert run(p._maybe_phase_opener(state, "default", p._get_shard("default"))) is False
     assert run(p._maybe_anniversary_push("default", p._get_shard("default"))) is False
-
-
-def test_activity_veto_via_whisper_dependency(plugin_factory_full):
-    p = _boot(plugin_factory_full)
-    run(p.set_capability(capability_id="whisper", enabled=False))
-    # 活动行搭载身体轻语：上游关则连带不生效
-    assert p._cap_effective("activity_sense") is False
-    line = run(p._build_activity_context_line(p._current_phase_state(), p._get_shard("default")))
-    assert line == ""
 
 
 # ---------- 工具显隐（高级选项） ----------
@@ -262,59 +262,57 @@ def _install_fake_tools(p, names):
     return p
 
 
-_MOOD_TOOLS = (
-    "mood_ebb_tide", "mood_sea_fog", "mood_shallow_reef", "mood_storm_surge",
-    "mood_seek_harbor", "mood_ripple", "mood_warm_current", "mood_spring_tide",
-    "mood_rising_tide", "mood_drift_bottle",
-)
+_CAP_TOOLS = ("mood_drift_bottle", "mood_recall_fragments", "mood_check_memory", "mood_journal_write")
 
 
 def test_gentle_mode_no_tool_notices(plugin_factory_full):
-    p = _boot(plugin_factory_full, mood_extra={"enabled": False})
-    _install_fake_tools(p, _MOOD_TOOLS)
+    p = _boot(plugin_factory_full)
+    run(p.set_capability(capability_id="notes", enabled=False))
+    _install_fake_tools(p, _CAP_TOOLS)
     p._sync_tool_visibility()
     assert p._notify_log == []
     assert p._cap_hidden_tools == set()
 
 
 def test_hide_mode_unregisters_disabled_and_rehangs(plugin_factory_full):
-    p = _boot(plugin_factory_full, mood_extra={"enabled": False})
-    _install_fake_tools(p, _MOOD_TOOLS)
+    p = _boot(plugin_factory_full)
+    _install_fake_tools(p, _CAP_TOOLS)
+    p._fragments_cfg["enabled"] = False
     run(p.set_capability_flags(hide_disabled_tools=True))
-    assert ("unregister", "mood_ebb_tide") in p._notify_log
-    assert len(p._cap_hidden_tools) == 10
+    assert ("unregister", "mood_recall_fragments") in p._notify_log
+    assert p._cap_hidden_tools == {"mood_recall_fragments", "mood_check_memory"}
     # 巡检跳过隐藏名单：不抵消
     p._notify_log.clear()
-    p._reemit_missing_tools(list(_MOOD_TOOLS[:3]))
+    p._reemit_missing_tools(["mood_recall_fragments", "mood_check_memory"])
     assert p._notify_log == []
-    # 恢复情绪引擎 → 重新挂上
-    p._mood_cfg["enabled"] = True
+    # 恢复对话片段 → 重新挂上
+    p._fragments_cfg["enabled"] = True
     p._sync_tool_visibility()
-    assert ("register", "mood_ebb_tide") in p._notify_log
+    assert ("register", "mood_recall_fragments") in p._notify_log
     assert p._cap_hidden_tools == set()
     # 再关掉 → 幂等重摘
-    p._mood_cfg["enabled"] = False
+    p._fragments_cfg["enabled"] = False
     p._sync_tool_visibility()
-    assert ("unregister", "mood_ebb_tide") in p._notify_log
+    assert ("unregister", "mood_recall_fragments") in p._notify_log
 
 
 def test_hide_mode_keeps_tools_live_for_any_role(plugin_factory_full):
-    p = _boot(plugin_factory_full, mood_extra={"enabled": False})
-    _install_fake_tools(p, _MOOD_TOOLS)
+    p = _boot(plugin_factory_full)
+    _install_fake_tools(p, _CAP_TOOLS)
     run(p._ensure_shard("小灵"))
     run(p.set_capability_flags(hide_disabled_tools=True))
-    assert len(p._cap_hidden_tools) == 10
-    # 小灵开着情绪引擎（配置默认开，只 YUI 否决？——此处反过来：YUI 否决）
-    run(p.set_capability(capability_id="mood_engine", enabled=True))  # 先撤 config 影响？不：配置仍关
-    # 配置关着时任何角色都不生效 → 维持隐藏
-    assert len(p._cap_hidden_tools) == 10
-    p._mood_cfg["enabled"] = True
+    # 只有 default 关了手记：小灵仍在用 → 维持在位
+    run(p.set_capability(capability_id="notes", enabled=False, lanlan="default"))
     p._sync_tool_visibility()
-    assert p._cap_hidden_tools == set()
-    # 再配置关但小灵…均关才摘；回到关：全角色不生效 → 摘
-    p._mood_cfg["enabled"] = False
+    assert "mood_drift_bottle" not in p._cap_hidden_tools
+    # 两个角色都关 → 摘
+    run(p.set_capability(capability_id="notes", enabled=False, lanlan="小灵"))
     p._sync_tool_visibility()
-    assert len(p._cap_hidden_tools) == 10
+    assert "mood_drift_bottle" in p._cap_hidden_tools
+    # 任一角色恢复 → 重挂
+    run(p.set_capability(capability_id="notes", enabled=True, lanlan="小灵"))
+    p._sync_tool_visibility()
+    assert "mood_drift_bottle" not in p._cap_hidden_tools
 
 
 def test_hide_flags_roundtrip_via_settings(plugin_factory_full):
@@ -348,22 +346,20 @@ def test_dashboard_carries_capabilities_view(plugin_factory_full):
     view = run(p.dashboard())["capabilities"]
     assert view["master_enabled"] is True
     by_id = {c["id"]: c for c in view["capabilities"]}
-    assert by_id["mood_engine"]["enabled"] is True
+    assert by_id["notes"]["enabled"] is True
     # 功能页否决 → 下一帧 dashboard 即如实反映（无需另拉 list_capabilities）
-    run(p.set_capability(capability_id="tone_sense", enabled=False))
+    run(p.set_capability(capability_id="notes", enabled=False))
     view2 = run(p.dashboard())["capabilities"]
     by_id2 = {c["id"]: c for c in view2["capabilities"]}
-    assert by_id2["tone_sense"]["enabled"] is False
-    assert by_id2["tone_sense"]["source"] == "user_off"
-    # 总开关关 → 下一帧 master_off 全灭；状态条 system_enabled 不受总开关牵连
-    run(p.set_capability(capability_id="phase_openers", enabled=False))
+    assert by_id2["notes"]["enabled"] is False
+    assert by_id2["notes"]["source"] == "user_off"
+    # 总开关关 → 下一帧 master_off 全灭
     p._get_shard(view2["lanlan"] or "default").cycle["enabled"] = False
     view3 = run(p.dashboard())["capabilities"]
     assert view3["master_enabled"] is False
     assert all(not c["enabled"] for c in view3["capabilities"])
-    mood = run(p.dashboard())["mood"]
-    # 情绪系统"本身"还开着（只是否决了开场白/语气）：不因总开关叠加双重提示
-    assert mood["system_enabled"] is True
+    # 情绪系统已停用：dashboard 不再下发情绪载荷
+    assert "mood" not in run(p.dashboard())
 
 
 def test_list_capabilities_and_dashboard_same_builder(plugin_factory_full):

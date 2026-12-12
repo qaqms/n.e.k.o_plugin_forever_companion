@@ -1,8 +1,8 @@
 """插件状态机单测（独立仓库可跑，不依赖宿主）。
 
-覆盖问题清单点名的回归高发区：_MoodState 迁移/过期、_should_inject 的
-interval_n 计数语义、非限时动作兜底、supervise 到期恢复与幂等、
-主动搭话暂停/恢复原值、日记截断、活动感知与表情联动注入文本。
+覆盖问题清单点名的回归高发区：_MoodState 数据兼容（情绪系统已暂停，数据仍保留）、
+_should_inject 的 interval_n 计数语义、主动搭话暂停/恢复原值、日记截断、
+活动感知注入文本与变化门控。
 
 依赖 tests/conftest.py 注入的宿主 SDK 桩与 ``plugin_factory`` / ``tm`` fixture。
 运行方式（插件目录内）：uv run python -m pytest tests -q
@@ -14,6 +14,11 @@ import types
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def _with_activity(p, idle=3600):
+    """给注入一个可说的活动上下文（调试覆写，不访问真实系统信号）。"""
+    p._activity_override = {"idle": idle, "category": None, "privacy": "visible"}
 
 
 # ---------- _MoodState ----------
@@ -46,92 +51,38 @@ def test_timed_action_expiry(tm) -> None:
 
 def test_interval_n_gate_does_not_consume_counter(plugin_factory) -> None:
     p = plugin_factory({"inject_mode": "interval_n", "inject_interval_n": 2})
+    _with_activity(p)
 
     assert run(p._handle_new_user_message(1.0, "你好")) is False  # count 1 < 2
     assert run(p._handle_new_user_message(2.0, "你好")) is True   # count 2 → 注入并清零
     assert p._user_message_count_since_inject == 0
 
-    # 变化门控拦截：内容与上次注入完全相同 → 不注入、不消耗计数
-    state = p._current_phase_state()
-    p._last_injected_whisper_key = p._whisper_state_key(state)
+    # 变化门控拦截：活动上下文与上次注入完全相同 → 不注入、不消耗计数
     assert run(p._handle_new_user_message(3.0, "你好")) is False  # count 1 < 2
     assert run(p._handle_new_user_message(4.0, "你好")) is False  # count 2 → 尝试但被门控拦截
     assert p._user_message_count_since_inject == 2  # 计数保留，未被白白消耗
     pushed_before = len(p._pushed)
 
     # 内容一旦变化，下一条消息立即注入（不需要重新攒满）
-    p._last_injected_whisper_key = ""
+    p._activity_override = {"idle": 5, "category": "work", "privacy": "visible"}
     assert run(p._handle_new_user_message(5.0, "你好")) is True
     assert len(p._pushed) == pushed_before + 1
     assert p._user_message_count_since_inject == 0
 
 
+def test_no_activity_context_means_no_injection(plugin_factory) -> None:
+    """1.5.0：周期与情绪移除后，注入只剩活动感知；没有可说的就什么都不递。"""
+    p = plugin_factory()
+    assert run(p._handle_new_user_message(1.0, "你好")) is False
+    assert not [m for m in p._pushed if m.get("ai_behavior") == "read"]
+
+
 def test_duplicate_timestamp_ignored(plugin_factory) -> None:
     p = plugin_factory()
+    _with_activity(p)
     assert run(p._handle_new_user_message(1.0, "你好")) is True
     # 同水位消息（轮询重复读到同一条记录）不再触发
     assert run(p._handle_new_user_message(1.0, "你好")) is False
-
-
-# ---------- 非限时动作兜底 ----------
-
-
-def _patch_clock(monkeypatch, tm, holder):
-    monkeypatch.setattr(tm.time, "time", lambda: holder[0])
-
-
-def test_seek_harbor_fallback_auto_resolves(monkeypatch, tm, plugin_factory) -> None:
-    p = plugin_factory()
-    now = [1000.0]
-    _patch_clock(monkeypatch, tm, now)
-
-    run(p._apply_mood_action(action="seek_harbor", minutes=None, reason="委屈", timed=False))
-    assert p._mood_state.action == "seek_harbor"
-
-    now[0] = 1000.0 + 19 * 60  # 未到默认 20 分钟阈值
-    assert run(p._fallback_open_action_if_due()) == ""
-    assert p._mood_state.action == "seek_harbor"
-
-    now[0] = 1000.0 + 20 * 60  # 达到阈值：自动解除
-    assert run(p._fallback_open_action_if_due()) == "seek_harbor"
-    assert p._mood_state.action == ""
-    # 限时动作不受兜底影响
-    run(p._apply_mood_action(action="ebb_tide", minutes=30, reason="", timed=True))
-    now[0] += 400 * 60
-    assert run(p._fallback_open_action_if_due()) == ""
-
-
-def test_seek_harbor_fallback_disabled_by_zero(monkeypatch, tm, plugin_factory) -> None:
-    p = plugin_factory(mood_extra={"open_action_timeout_minutes": 0})
-    now = [1000.0]
-    _patch_clock(monkeypatch, tm, now)
-    run(p._apply_mood_action(action="seek_harbor", minutes=None, reason="", timed=False))
-    now[0] += 10000 * 60
-    assert run(p._fallback_open_action_if_due()) == ""
-    assert p._mood_state.action == "seek_harbor"
-
-
-# ---------- supervise：到期恢复与幂等 ----------
-
-
-def test_supervise_clears_expired_record_without_starting_a_turn(monkeypatch, tm, plugin_factory) -> None:
-    p = plugin_factory()
-    now = [1000.0]
-    _patch_clock(monkeypatch, tm, now)
-    run(p._apply_mood_action(action="ebb_tide", minutes=20, reason="", timed=True))
-    assert p._mood_state.is_active()
-
-    now[0] = 1000.0 + 21 * 60  # 到期
-    run(p._supervise_once())
-    assert p._mood_state.action == ""
-    recovery = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.mood_recovered"]
-    assert len(recovery) == 1
-    assert recovery[0]["ai_behavior"] == "read"
-
-    # 幂等：再跑一趟不产生第二条恢复消息
-    run(p._supervise_once())
-    recovery2 = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.mood_recovered"]
-    assert len(recovery2) == len(recovery)
 
 
 # ---------- 主动搭话暂停/恢复 ----------
@@ -205,7 +156,7 @@ def test_diary_preserves_memory_and_disk_history_consistently(tm, plugin_factory
     assert p._diary[-1]["entry"] == "e129"
 
 
-# ---------- 注入文本：活动感知 / 表情联动 / 阶段×情绪 ----------
+# ---------- 注入文本：活动感知 ----------
 
 
 def _snapshot(privacy="visible", idle=None, category=None):
@@ -223,15 +174,10 @@ def _stub_activity(monkeypatch, snap):
     monkeypatch.setattr(sys.modules["plugin.sdk.plugin"], "get_os_activity_snapshot", fake)
 
 
-def test_activity_context_long_idle(monkeypatch, tm, plugin_factory) -> None:
+def test_activity_context_long_idle(monkeypatch, plugin_factory) -> None:
     p = plugin_factory()
     _stub_activity(monkeypatch, _snapshot(idle=3600))
-    state = tm.compute_phase_state(
-        today=tm.parse_anchor_date("2026-08-02"),
-        anchor=tm.parse_anchor_date("2026-08-01"),
-        cycle_length=28, period_length=5, ovulation_day=14, ovulation_window=3,
-    )
-    line = run(p._build_activity_context_line(state))
+    line = run(p._build_activity_context_line())
     assert "没在电脑前" in line
     assert p._last_activity_context_key == "idle"
 
@@ -239,15 +185,13 @@ def test_activity_context_long_idle(monkeypatch, tm, plugin_factory) -> None:
 def test_activity_context_private_is_silent(monkeypatch, plugin_factory) -> None:
     p = plugin_factory()
     _stub_activity(monkeypatch, _snapshot(privacy="private", idle=9999, category="work"))
-    state = p._current_phase_state()
-    assert run(p._build_activity_context_line(state)) == ""
+    assert run(p._build_activity_context_line()) == ""
 
 
 def test_activity_context_focus_work(monkeypatch, plugin_factory) -> None:
     p = plugin_factory()
     _stub_activity(monkeypatch, _snapshot(idle=5, category="work"))
-    state = p._current_phase_state()
-    line = run(p._build_activity_context_line(state))
+    line = run(p._build_activity_context_line())
     assert "专注" in line
     assert p._last_activity_context_key == "focus:work"
 
@@ -255,39 +199,13 @@ def test_activity_context_focus_work(monkeypatch, plugin_factory) -> None:
 def test_activity_context_disabled_by_config(monkeypatch, plugin_factory) -> None:
     p = plugin_factory({"activity_context": False})
     _stub_activity(monkeypatch, _snapshot(idle=9999))
-    assert run(p._build_activity_context_line(p._current_phase_state())) == ""
-
-
-def test_mood_context_line_preserves_character_decision(plugin_factory) -> None:
-    p = plugin_factory()
-    p._mood_state.action = "ebb_tide"
-    p._mood_state.started_at = 1.0
-    p._mood_state.expires_at = 10.0**12
-    line = p._build_mood_context_line()
-    assert "不覆盖你的性格和当前对话" in line
-    assert "无需先调用工具才允许改变语气" in line
-    assert "冷战沉默" in line
-
-
-def test_whisper_contains_phase_mood_note(tm, plugin_factory) -> None:
-    from datetime import date
-
-    p = plugin_factory()
-    state = tm.compute_phase_state(
-        today=date(2026, 8, 2),
-        anchor=date(2026, 8, 1),
-        cycle_length=28, period_length=5, ovulation_day=14, ovulation_window=3,
-    )
-    text = tm.build_body_whisper(p._phases_cfg, state, timezone_name="Asia/Shanghai")
-    assert "情绪更敏感" in text
+    assert run(p._build_activity_context_line()) == ""
 
 
 def test_timezone_default_is_auto(plugin_factory) -> None:
     p = plugin_factory()
     p._tide_cfg.pop("timezone", None)
     # 缺省时区不再硬编码 Asia/Shanghai，而是 auto（系统本地）
-    phase = p._current_phase_state()
-    assert phase.phase in ("menstrual", "follicular", "ovulatory", "luteal")
     assert p._settings_snapshot()["timezone"] == "auto"
 
 
@@ -314,6 +232,7 @@ def test_tick_skips_bus_messages_from_before_startup(plugin_factory) -> None:
     from types import SimpleNamespace
 
     p = plugin_factory(tide_extra={"enabled": True, "inject_mode": "every_user_message"})
+    _with_activity(p)
     shard = p._get_shard("default")
     before = p._started_at_wall - 30
     records = [SimpleNamespace(payload={"type": "user_message", "content": "重启前说的", "_ts": before})]
@@ -385,39 +304,14 @@ def test_poll_missing_bus_is_silent_safe(plugin_factory) -> None:
     assert run(p._poll_latest_user_message()) is None  # 不抛异常，只告警一次
 
 
-# ---------- 和好提醒（沉默情绪 + 道歉关键词） ----------
-
-
-def test_reconcile_nudge_pushed_during_silent_mood(plugin_factory) -> None:
-    """回归：模型常"演"和好却忘调 mood_rising_tide，面板卡冷战；
-    沉默情绪期间命中道歉关键词应推一条 read 提醒，且 5 分钟节流。"""
-    p = plugin_factory()
-    p._proactive_http = _HttpRecorder(master_value=False)
-    run(p.set_mood(action="ebb_tide", minutes=30))
-    n0 = len(p._pushed)
-    run(p._maybe_nudge_reconcile("对不起嘛，别生气了好不好"))
-    nudges = [m for m in p._pushed[n0:] if m.get("metadata", {}).get("message_type") == "forever_companion.reconcile_nudge"]
-    assert len(nudges) == 1
-    assert nudges[0].get("ai_behavior") == "read"
-    # 节流：紧接着的下一条道歉不再重复推
-    run(p._maybe_nudge_reconcile("真的抱歉，我错了"))
-    nudges2 = [m for m in p._pushed[n0:] if m.get("metadata", {}).get("message_type") == "forever_companion.reconcile_nudge"]
-    assert len(nudges2) == 1
-
-
-def test_reconcile_nudge_not_pushed_without_silent_mood(plugin_factory) -> None:
-    p = plugin_factory()
-    run(p._maybe_nudge_reconcile("对不起"))
-    assert not p._pushed  # 无情绪状态时不提醒；日常道歉不该触发噪音
-
-
 # ---------- 开启开关时立即 prime 注入 ----------
 
 
 def test_toggle_on_primes_immediate_injection(plugin_factory) -> None:
-    """回归：开启总开关的瞬间先注入一次，不用等满 interval_n 条消息；
+    """回归：开启总开关的瞬间先注入一次当前活动上下文，不用等满 interval_n 条消息；
     关闭时不注入。切角色卡后插件重启场景下避免"开了没反应"的误判。"""
     p = plugin_factory()
+    _with_activity(p)
     if p._enabled():  # 测试配置默认开启，先关掉再验证"开启瞬间注入"
         run(p.toggle())
     assert not p._enabled()
@@ -431,6 +325,7 @@ def test_toggle_on_primes_immediate_injection(plugin_factory) -> None:
 
 def test_update_settings_enable_primes_injection(plugin_factory) -> None:
     p = plugin_factory()
+    _with_activity(p)
     run(p.update_settings(enabled=False))
     p._pushed.clear()
     run(p.update_settings(enabled=True))
@@ -479,27 +374,6 @@ def test_tool_health_scan_detects_real_missing(plugin_factory) -> None:
     assert missing == ["mood_sea_fog"]
 
 
-# ---------- set_mood 手动触发入口 ----------
-
-
-def test_set_mood_entry_applies_action(plugin_factory) -> None:
-    p = plugin_factory()
-    p._proactive_http = _HttpRecorder(master_value=False)
-    res = run(p.set_mood(action="storm_surge", minutes=10, reason="测试"))
-    assert res.value["action"] == "storm_surge"
-    assert p._mood_state.action == "storm_surge"
-    # 行为指令已推送（read 通道）
-    assert any(m.get("ai_behavior") == "read" for m in p._pushed)
-
-
-def test_set_mood_entry_rejects_unknown_action(plugin_factory) -> None:
-    p = plugin_factory()
-    res = run(p.set_mood(action="not_a_mood"))
-    # 非法动作返回 Err（带 error，无 value）
-    assert getattr(res, "error", None) is not None
-    assert p._mood_state.action == ""
-
-
 # ---------- 调试模式（debug_* 入口） ----------
 
 
@@ -527,36 +401,17 @@ def test_debug_force_activity_then_force_inject(plugin_factory) -> None:
     inj = run(p._debug_inject())
     assert inj.value["pushed"] is True
     assert "没在电脑前" in "".join(inj.value["texts"])
-    # 清除覆写后回到真实信号（默认桩信号不可用 → 无活动感知行）
+    assert inj.value["activity_key"] == inj.value["injected_key"] == "idle"
+    # 清除覆写后回到真实信号（默认桩信号不可用 → 无活动感知行 → 不注入）
     run(p._debug_force_activity())
     inj2 = run(p._debug_inject())
-    assert inj2.value["pushed"] is True
-    assert "没在电脑前" not in "".join(inj2.value["texts"])
-
-
-def test_debug_set_mood_accelerates_fallback(plugin_factory) -> None:
-    p = plugin_factory(mood_extra={"open_action_timeout_minutes": 120})
-    p._proactive_http = _HttpRecorder(master_value=False)
-    res = run(p._debug_set_mood(action="seek_harbor", minutes_ago=121))
-    assert res.value["action"] == "seek_harbor"
-    assert run(p._fallback_open_action_if_due()) == "seek_harbor"
-
-
-def test_debug_expire_mood_syncs_record_without_starting_reply(plugin_factory) -> None:
-    p = plugin_factory()
-    p._proactive_http = _HttpRecorder(master_value=False)
-    run(p._debug_set_mood(action="ebb_tide", duration_minutes=30))
-    res = run(p._debug_expire_mood())
-    assert res.value["forced"] is True
-    run(p._supervise_once())
-    assert p._mood_state.action == ""
-    notices = [m for m in p._pushed if m.get("metadata", {}).get("message_type") == "forever_companion.mood_recovered"]
-    assert len(notices) == 1
-    assert notices[0]["ai_behavior"] == "read"
+    assert inj2.value["pushed"] is False
+    assert inj2.value["texts"] == []
 
 
 def test_debug_simulate_user_message_advances_counter(plugin_factory) -> None:
     p = plugin_factory({"inject_mode": "interval_n", "inject_interval_n": 2})
+    _with_activity(p)
     r1 = run(p._debug_simulate_user_message("你好"))
     assert r1.value["injected"] is False and r1.value["message_counter"] == 1
     r2 = run(p._debug_simulate_user_message("你好"))

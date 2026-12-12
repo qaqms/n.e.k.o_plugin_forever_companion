@@ -76,34 +76,31 @@ def test_make_guide_record(tm) -> None:
 def test_build_readiness_defaults_missing_as_false(tm) -> None:
     # 空 signals：全按 False 容忍，must 项不过
     r = tm.build_readiness({})
-    assert [i["id"] for i in r["items"]] == ["rhythm", "anchor", "mood", "channels", "together"]
+    # 1.5.0：周期起点（anchor）与情绪系统（mood）两项随功能移除/停用下架
+    assert [i["id"] for i in r["items"]] == ["rhythm", "channels", "together"]
     assert r["must_ok"] is False
     assert r["all_ok"] is False
-    assert r["pending"] == 5
+    assert r["pending"] == 3
 
 
 def test_build_readiness_must_vs_suggest(tm) -> None:
     # must 全过、suggest 欠账：must_ok True、all_ok False（清单卡继续显示）
-    r = tm.build_readiness({"rhythm": True, "anchor": True})
+    r = tm.build_readiness({"rhythm": True, "anchor": False, "mood": False})
     assert r["must_ok"] is True
     assert r["all_ok"] is False
-    assert r["pending"] == 3
-    # 全就绪：整卡收起的判据
-    full = tm.build_readiness({
-        "rhythm": True, "anchor": True, "mood": True,
-        "channels": True, "together": True,
-    })
+    assert r["pending"] == 2
+    # 全就绪：整卡收起的判据（旧信号 anchor/mood 不再参与）
+    full = tm.build_readiness({"rhythm": True, "channels": True, "together": True})
     assert full["all_ok"] is True and full["pending"] == 0
 
 
 def test_build_readiness_item_shape(tm) -> None:
-    r = tm.build_readiness({"rhythm": False, "anchor": True, "mood": True, "channels": True})
+    r = tm.build_readiness({"rhythm": False, "channels": True})
     by_id = {i["id"]: i for i in r["items"]}
-    assert by_id["rhythm"] == {"id": "rhythm", "ok": False, "level": "must", "tab": "cycle"}
-    assert by_id["anchor"]["ok"] is True
+    assert by_id["rhythm"] == {"id": "rhythm", "ok": False, "level": "must", "tab": "settings"}
+    assert by_id["channels"] == {"id": "channels", "ok": True, "level": "suggest", "tab": "settings"}
     # 展示项无跳转页签
     assert by_id["together"]["tab"] == ""
-    assert by_id["mood"]["tab"] == "mood"
 
 
 # ---------- 入口 set_onboarding：内存位 + 落盘 + Err 传播 ----------
@@ -151,11 +148,11 @@ def test_dashboard_carries_onboarding(plugin_factory_full, tm) -> None:
     ctx = run(p.dashboard())
     ob = ctx["onboarding"]
     assert ob["wizard_pending"] is True
-    # DEFAULT_TIDE：enabled + 锚点已设 → must 两项已过
+    # DEFAULT_TIDE：enabled → must 项已过
     readiness = ob["readiness"]
     by_id = {i["id"]: i for i in readiness["items"]}
     assert by_id["rhythm"]["ok"] is True
-    assert by_id["anchor"]["ok"] is True
+    assert set(by_id) == {"rhythm", "channels", "together"}
     assert readiness["must_ok"] is True
     # 向导收尾后轮询即时反映（读内存位）
     run(p.set_onboarding(action="done"))
@@ -165,11 +162,11 @@ def test_dashboard_carries_onboarding(plugin_factory_full, tm) -> None:
 
 
 def test_dashboard_channels_signal(plugin_factory_full, tm) -> None:
-    """channels 信号：三条通道全休眠 → False；任一路在线 → True。"""
-    live = tm_panel_live(tm, {"tone": {"enabled": True, "dormant_reason": ""}})
-    assert live is True
+    """channels 信号：片段/我的日记两条通道全休眠 → False；任一路在线 → True。
+    1.5.0 语气通道停用，即便旧载荷里带着在线的 tone 也不算数。"""
+    assert tm_panel_live(tm, {"fragments": {"enabled": True, "dormant_reason": ""}}) is True
     dead = tm_panel_live(tm, {
-        "tone": {"enabled": False, "dormant_reason": ""},
+        "tone": {"enabled": True, "dormant_reason": ""},
         "fragments": {"enabled": True, "dormant_reason": "no_model"},
         "review": {"enabled": True, "dormant_reason": "free_route"},
     })

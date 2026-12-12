@@ -324,14 +324,17 @@ def test_periodic_invite_stays_read(plugin_factory) -> None:
 
 
 def test_invite_gated_by_switches(plugin_factory) -> None:
-    """三道闸任一关闭都拒绝递邀（fail-closed 不破）。"""
+    """总开关与 [journal] 任一关闭都拒绝递邀（fail-closed 不破）；停用的 [mood] 不再参与。"""
     p = plugin_factory()
     shard = run(p._ensure_shard("default"))
     p._journal_cfg["enabled"] = False
     assert run(p._maybe_journal_invite("default", shard, force=True)) == (False, "")
     p._journal_cfg["enabled"] = True
-    p._mood_cfg["enabled"] = False
+    shard.cycle["enabled"] = False
     assert run(p._maybe_journal_invite("default", shard, force=True)) == (False, "")
+    shard.cycle["enabled"] = True
+    p._mood_cfg["enabled"] = False
+    assert run(p._maybe_journal_invite("default", shard, force=True))[0] is True
 
 
 def test_manual_journal_rejects_missing_material_without_an_invitation(plugin_factory) -> None:

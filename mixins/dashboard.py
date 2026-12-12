@@ -15,11 +15,6 @@ from plugin.sdk.plugin import (
 from ..core.birthday import (
     parse_birthday,
 )
-from ..core.cycle import (
-    TideConfigError,
-    build_month_calendar,
-    build_status_payload,
-)
 from ..core.fragments import diary_display_record
 from ..core.journal import archive_brief, page_header
 from ..core.memory import (
@@ -59,7 +54,9 @@ class DashboardMixin:
     """Panel snapshots, channel readiness, and lightweight polling."""
 
     async def _tone_slot_options(self) -> list[JsonObject]:
-        """面板"语气分析模型槽位"下拉数据源：固定槽位列表 + 各槽当前 ModelId 显示值。
+        """面板模型槽位下拉数据源：固定槽位列表 + 各槽当前 ModelId 显示值。
+
+        1.5.0 起语气分析停用，这份数据仍供碎片提取/我的日记两条通道的槽位下拉显示模型名。
 
         GET /api/config/core_api 取不到（宿主不可达/超时）时退回静态列表（model 空串），
         整体 try/except，绝不能拖垮 dashboard 渲染。
@@ -90,93 +87,17 @@ class DashboardMixin:
     @ui.context(id="dashboard")
     async def dashboard(self) -> JsonObject:
         lanlan, shard = await self._current_shard_async()
-        try:
-            phase = self._current_phase_state(shard)
-            status = build_status_payload(phase, enabled=self._enabled(shard))
-        except TideConfigError as exc:
-            status = {"enabled": self._enabled(shard), "error": str(exc)}
-        mood_active = self._mood_enabled(shard) and shard.mood.is_active()
-        # 连续心情（只可视化不注入）：读取时惰性衰减到当前时刻，保留两位小数下发
-        valence, arousal = self._current_affect(shard)
-        mood_payload: JsonObject = {
-            "active": mood_active,
-            "history": [dict(item) for item in reversed(shard.mood.history[-12:])],
-            # 系统级开关态（忽略总开关，防双重提示）：配置 ∧ 能力否决集
-            # （1.2.7 能力中心：功能页关掉情绪引擎，状态条提示也要如实跟上）
-            "system_enabled": self._cap_config_on("mood_engine", lanlan),
-            "affect": {
-                "valence": round(valence, 2),
-                "arousal": round(arousal, 2),
-                # 静息基线下发给仪表盘画"平复回归位"刻度
-                "arousal_baseline": round(self._affect_arousal_baseline(), 2),
-            },
-        }
-        if mood_active:
-            mood_payload.update(
-                {
-                    "action": shard.mood.action,
-                    "action_label": self._action_label(shard.mood.action),
-                    "reason": shard.mood.reason,
-                    "origin": shard.mood.origin,
-                    "started_at": shard.mood.started_at,
-                    "expires_at": shard.mood.expires_at or None,
-                }
-            )
-        # 潮汐日历：当前月前后各一个月的逐日推算（委婉显示，一律以"潮汐"代称）。
-        # 结果按（角色, 当天日期, 周期参数指纹）缓存：面板 5s 轮询，同日同参数直接复用；
-        # 改参数/锚点/快进、跨天、切角色都会改变 key 自然失效，无需显式清理
-        calendar = None
-        try:
-            params = self._cycle_params(shard)
-            today = self._today_str()
-            cal_key = (
-                lanlan,
-                today.isoformat(),
-                params["anchor"].isoformat(),
-                int(params["cycle_length"]),
-                int(params["period_length"]),
-                int(params["ovulation_day"]),
-                int(params["ovulation_window"]),
-                int(params["advance_days"]),
-                bool(self._auto_derive(shard)),
-            )
-            cached_key, cached_months = self._calendar_cache
-            if cached_months is not None and cached_key == cal_key:
-                months = cached_months
-            else:
-                months = build_month_calendar(
-                    today=today,
-                    anchor=params["anchor"],
-                    cycle_length=params["cycle_length"],
-                    period_length=params["period_length"],
-                    ovulation_day=params["ovulation_day"],
-                    ovulation_window=params["ovulation_window"],
-                    advance_days=params["advance_days"],
-                )
-                self._calendar_cache = (cal_key, months)
-            calendar = {"months": months}
-        except TideConfigError as exc:
-            calendar = {"error": str(exc)}
+        status: JsonObject = {"enabled": self._enabled(shard)}
         # 各角色状态摘要（含孤儿标注）：orphan = 在 lanlan_index 但不在宿主现存名单。
         # 名单不可达（None=未知）时一律标 False，绝不误标。
         known = await self._fetch_known_catgirls()
         lanlan_list: list[JsonObject] = []
         for name in self._lanlan_index:
             item_shard = self._get_shard(name)
-            try:
-                item_phase = self._current_phase_state(item_shard).phase
-            except TideConfigError:
-                item_phase = "error"
-            except Exception:  # noqa: BLE001 - 摘要尽力而为，单角色异常不拖垮面板
-                item_phase = ""
             lanlan_list.append(
                 {
                     "name": name,
                     "enabled": self._enabled(item_shard),
-                    "phase": item_phase,
-                    "mood_active": self._mood_enabled(item_shard) and item_shard.mood.is_active(),
-                    # 动作 id 一并下发：面板管理区徽标按语气分色（正面 success/其余 warning）
-                    "mood_action": item_shard.mood.action if item_shard.mood.is_active() else "",
                     "orphan": bool(known is not None and name not in known),
                 }
             )
@@ -201,20 +122,10 @@ class DashboardMixin:
 
         recent_diary = diary_partition(shard.diary)
         auto_count = sum(1 for item in recent_diary if str(item.get("source") or "self") == "auto")
-        # 模型通道状态灯（情绪页"模型通道"卡 + 总览共用）：三个小模型通道各自
-        # 能否工作 + 休眠原因 + 实际走的那条路（transport）。语气走宿主情感端点
-        # （enabled 判定），碎片/成文按各自 mode 走宿主管线或自定义直连
-        tone_slot = str(self._emotion_sense_cfg.get("slot") or "").strip()
+        # 模型通道状态灯（设置页 + 总览共用）：两个小模型通道各自能否工作 + 休眠
+        # 原因 + 实际走的那条路（transport）。碎片/成文按各自 mode 走宿主管线或
+        # 自定义直连。1.5.0 起语气通道随情绪系统停用，不再下发
         channel_status = {
-            "tone": {
-                "enabled": self._emotion_sense_enabled(shard),
-                "dormant_reason": "",
-                # 语气没有 mode 旋钮：槽位留空/emotion = 经宿主端点，选了别的槽才是直连
-                "transport": (
-                    "gateway" if tone_slot == "gateway" else
-                    _CHANNEL_TRANSPORT_DIRECT if tone_slot and tone_slot != "emotion" else _CHANNEL_TRANSPORT_HOST
-                ),
-            },
             "fragments": await self._channel_dormancy(
                 self._fragments_enabled(shard),
                 self._fragments_cfg,
@@ -232,10 +143,6 @@ class DashboardMixin:
                 shard=shard,
             ),
         }
-        if tone_slot == "gateway":
-            channel_status["tone"]["dormant_reason"] = self._model_gateway.readiness("tone")
-            if self._agent_tier_gate(shard, "agent", ignore_pace=True):
-                channel_status["tone"]["dormant_reason"] = _CHANNEL_BUDGET_REASON
         # 近 7 天互动轮数（总览"相处信号"卡）：从时光日记/手记时间戳聚合太粗，
         # 直接看 review_stats 太短视（成文即清零）——改为统计 diary 时间线里
         # 最近 7 天的条目数（她的手记+碎片都是互动的沉淀，可作相处活跃度的代理）
@@ -245,15 +152,11 @@ class DashboardMixin:
             "lanlan": lanlan,
             "lanlan_list": lanlan_list,
             "status": status,
-            "anchor_date": str(shard.cycle.get("anchor_date") or self._tide_cfg.get("anchor_date") or ""),
-            "advance_days": int(shard.cycle.get("advance_days") or 0),
-            "mood": mood_payload,
             "settings": self._settings_snapshot(shard),
+            # 模型槽位下拉选项（含各槽当前模型名；拉取失败时静态兜底）：碎片/成文通道共用
+            "tone_slot_options": await self._tone_slot_options(),
             # 面板外观（1.2.0）：图库/外观参数不进轮询，面板打开时走
             # get_panel_gallery 一次性按需拉取（原"轻量标记"通道前端从未消费，已删）
-            # 语气分析模型槽位下拉选项（含各槽当前模型名；拉取失败时静态兜底）
-            "tone_slot_options": await self._tone_slot_options(),
-            "calendar": calendar,
             "diary_recent": [_diary_view(item) for item in reversed(recent_diary[-12:])],
             "diary_total": len(recent_diary),
             "diary_archive_total": len(shard.diary) - len(recent_diary),
@@ -288,7 +191,7 @@ class DashboardMixin:
             # 档案室（1.3.0）：旧卷宗合档概览（极轻量：卷数 + 时段）——面板据此
             # 决定画不画档案架末尾那只档案盒；全量翻阅走 get_review(scope=archive)
             "review_archive_brief": review_archive_brief(shard.review_archive),
-            # 模型通道状态灯（情绪页"模型通道"卡）：""(正常) / free_route / no_model / disabled
+            # 模型通道状态灯：""(正常) / free_route / no_model / disabled
             "channel_status": channel_status,
             # agent 档当日消耗读数（1.3.3 修订轮）：预算是全局配置、消耗按角色记，
             # 所以这一份随 shard 下发而不塞进 settings 快照；面板只给读数
@@ -300,6 +203,8 @@ class DashboardMixin:
             # 与总开关/设置页/后台变化同帧一致——"按需拉一次就定格"的窗口不存在；
             # list_capabilities 入口保留（API/调试），同一构建器口径唯一
             "capabilities": self._cap_view(lanlan),
+            # 「状态」页数据源（纯内存小载荷）：档位、阶梯、回忆、最近变化与分析状态
+            "bond": self._bond_view(lanlan, shard),
             # 近 7 天相处活跃度（总览"相处信号"卡）：时光日记近 7 天条目数
             "week_activity": week_turns,
             # 相处统计（1.1.0）：数字摘要 + 徽章墙进 5s 轮询（纯本地即时计算，
@@ -317,8 +222,6 @@ class DashboardMixin:
                 "readiness": build_readiness(
                     {
                         "rhythm": self._enabled(shard),
-                        "anchor": bool(str(shard.cycle.get("anchor_date") or self._tide_cfg.get("anchor_date") or "")),
-                        "mood": self._cap_config_on("mood_engine", lanlan),
                         "channels": self._channels_any_live(channel_status),
                         "together": bool(shard.stats.get("first_seen")),
                     }
@@ -356,8 +259,8 @@ class DashboardMixin:
 
     @staticmethod
     def _channels_any_live(channel_status: JsonObject) -> bool:
-        """语气/碎片/成文三条模型通道是否至少一路可用（就绪清单信号）。"""
-        for key in ("tone", "fragments", "review"):
+        """碎片/成文两条模型通道是否至少一路可用（就绪清单信号）。"""
+        for key in ("fragments", "review"):
             item = channel_status.get(key) or {}
             if item.get("enabled") and not item.get("dormant_reason"):
                 return True

@@ -70,12 +70,12 @@ def test_build_intro_payload_key_derivation():
     from forever_companion.core.intros import build_intro_payload
 
     spec = SimpleNamespace(
-        id="whisper", depends=(), config=None, llm="injection", tools=()
+        id="activity_sense", depends=(), config=None, llm="injection", tools=()
     )
     payload = build_intro_payload(spec, _fake_ref)
     assert payload["found"] is True
-    assert payload["purpose"]["$i18n"] == "panel.capintro.whisper.purpose"
-    assert payload["flow"][0]["label"]["$i18n"] == "panel.capintro.whisper.flow1"
+    assert payload["purpose"]["$i18n"] == "panel.capintro.activity_sense.purpose"
+    assert payload["flow"][0]["label"]["$i18n"] == "panel.capintro.activity_sense.flow1"
     # 1.2.7 用户反馈去 emoji：payload 不得再携带 icon 字段（防回潮）
     assert all("icon" not in n for n in payload["flow"])
     assert payload["config_keys"] == []
@@ -88,14 +88,24 @@ def test_build_intro_payload_structural_facts_from_spec():
     from forever_companion.core.intros import build_intro_payload
 
     # 依赖/配置键/触点/工具全部现场取自声明表：介绍与开关状态永同一口径
-    payload = build_intro_payload(CAPABILITY_SPECS["tone_sense"], _fake_ref)
-    assert payload["deps"] == ["mood_engine"]
-    assert payload["config_keys"] == ["[emotion_sense].enabled"]
-    assert payload["llm"] == "host_http"
+    payload = build_intro_payload(CAPABILITY_SPECS["fragments"], _fake_ref)
+    assert payload["deps"] == []
+    assert payload["config_keys"] == ["[fragments].enabled"]
+    assert payload["llm"] == "direct"
+    assert set(payload["tools"]) == {"mood_recall_fragments", "mood_check_memory"}
 
-    mood = build_intro_payload(CAPABILITY_SPECS["mood_engine"], _fake_ref)
-    assert "mood_ebb_tide" in mood["tools"]
-    assert mood["config_keys"] == ["[mood].enabled"]
+    notes = build_intro_payload(CAPABILITY_SPECS["notes"], _fake_ref)
+    assert notes["tools"] == ["mood_drift_bottle"]
+    assert notes["config_keys"] == []
+    assert notes["llm"] == "tool"
+
+
+def test_intros_cover_exactly_the_registered_capabilities():
+    """1.5.0：周期两项与情绪两项的介绍不在主表（情绪两项停放在 mood/intros.py）。"""
+    from forever_companion.core.capabilities import CAPABILITY_SPECS
+    from forever_companion.core.intros import CAP_INTROS
+
+    assert set(CAP_INTROS) == set(CAPABILITY_SPECS)
 
 
 def test_build_intro_payload_missing_intro_found_false():
@@ -125,19 +135,22 @@ def run(coro):
 
 
 def test_get_capability_intro_entry(plugin_factory_full):
-    from forever_companion import Ok
+    from forever_companion import Err, Ok
 
     p = plugin_factory_full()
-    res = run(p.get_capability_intro(capability_id="mood_engine"))
+    res = run(p.get_capability_intro(capability_id="journal"))
     assert isinstance(res, Ok)
     data = res.value
     assert data["found"] is True
     # conftest 的 tr 桩直出中文（= zh 用户视角）：正文非空、结构齐
     assert isinstance(data["purpose"], str) and len(data["purpose"]) > 20
     assert data["deps"] == []
-    assert data["config_keys"] == ["[mood].enabled"]
+    assert data["config_keys"] == ["[journal].enabled"]
     assert data["scenarios"] and data["limits"]
     assert all(isinstance(n["kind"], str) for n in data["flow"])
+    # 已下架/停用的能力 id 不再可查
+    for gone in ("whisper", "mood_engine"):
+        assert isinstance(run(p.get_capability_intro(capability_id=gone)), Err)
 
 
 def test_intro_entry_adapts_keyword_only_tr(plugin_factory_full, monkeypatch):
@@ -160,11 +173,11 @@ def test_intro_entry_adapts_keyword_only_tr(plugin_factory_full, monkeypatch):
 
     monkeypatch.setattr(cap_mod, "tr", prod_like_tr)
     p = plugin_factory_full()
-    res = run(p.get_capability_intro(capability_id="whisper"))
+    res = run(p.get_capability_intro(capability_id="activity_sense"))
     assert isinstance(res, Ok)
     payload = res.value
     # 生产形态的引用 dict 原样透传（前端 resolveText 按 $i18n 展开）
-    assert payload["purpose"]["$i18n"] == "panel.capintro.whisper.purpose"
+    assert payload["purpose"]["$i18n"] == "panel.capintro.activity_sense.purpose"
     assert payload["flow"] and payload["flow"][0]["label"]["$i18n"].endswith("flow1")
     assert calls and all(c.startswith("panel.capintro.") for c in calls)
 
@@ -230,10 +243,12 @@ def test_i18n_files_cover_intro_keys(locale_file):
             for action_id, label, description in intro.actions:
                 assert messages[f"mood.{action_id}"] == label, (cap_id, action_id)
                 assert messages[f"panel.capintro.{cap_id}.action.{action_id}"] == description, (cap_id, action_id)
-        # 声明表没有的能力不应留孤儿 key
+        # 声明表没有的能力不应留孤儿 key。例外：capintro.tsx 的通用"动作说明"区块
+        # 静态引用 mood_engine.actionsTitle（情绪停用后该区块不渲染，接回时复用）
         orphan = [
             k for k in messages
             if k.startswith("panel.capintro.")
+            and k != "panel.capintro.mood_engine.actionsTitle"
             and k.split(".")[2] not in set(CAPABILITY_SPECS)
             and k.split(".")[2] not in {
                 "open", "purpose", "scenarios", "limits", "deps", "flowTitle",
@@ -256,39 +271,36 @@ def test_intro_chinese_copy_stays_brief():
         assert all(len(text) <= 85 for text in intro.limits), cap_id
 
 
-def test_mood_action_guide_covers_states_and_release_without_diary_tools():
+def test_registered_capabilities_have_no_action_guides():
+    """情绪动作说明随 mood_engine 停放到 mood/intros.py；主表能力都不带 actions。"""
     from forever_companion.core.capabilities import CAPABILITY_SPECS
     from forever_companion.core.intros import build_intro_payload
 
-    spec = CAPABILITY_SPECS["mood_engine"]
-    payload = build_intro_payload(spec, _fake_ref)
-    actions = {action["id"]: action for action in payload["actions"]}
-    assert len(actions) == len(payload["actions"]) == 9
-    assert {f"mood_{action_id}" for action_id in actions} == set(spec.tools) - {"mood_drift_bottle"}
-    assert actions["rising_tide"]["label"]["$i18n"] == "mood.rising_tide"
-    assert "心情好了" in actions["rising_tide"]["description"]["default"]
-    assert "不是新的持续状态" in actions["rising_tide"]["description"]["default"]
-    assert "默认 20 分钟的兜底解除" in actions["seek_harbor"]["description"]["default"]
-    assert build_intro_payload(CAPABILITY_SPECS["whisper"], _fake_ref)["actions"] == []
+    for spec in CAPABILITY_SPECS.values():
+        assert build_intro_payload(spec, _fake_ref)["actions"] == []
 
 
 def test_intro_copy_keeps_hint_and_simulation_boundaries():
     from forever_companion.core.intros import CAP_INTROS
 
-    whisper = CAP_INTROS["whisper"]
-    assert "后台" in whisper.purpose and "不单独显示消息" in whisper.purpose
-    assert any("模型决定" in text and "不能保证措辞" in text for text in whisper.limits)
-    assert any("模拟状态" in text and "现实健康判断" in text for text in whisper.limits)
+    activity = CAP_INTROS["activity_sense"]
+    assert any("不重复" in text for text in activity.limits)
     assert any("不补发" in text for text in CAP_INTROS["anniversary"].limits)
     assert any("不计算或提供年龄" in text for text in CAP_INTROS["birthday"].limits)
     assert any("工具仍可用" in text and "自主写作" in text for text in CAP_INTROS["journal"].limits)
+    # 手记会镜像进对话：介绍必须如实说明可能进入记忆，删除只移除面板记录
+    assert any("可能进入 N.E.K.O 记忆" in text for text in CAP_INTROS["notes"].limits)
+    # 情绪与周期的说法不得残留在主表介绍里
+    for intro in CAP_INTROS.values():
+        for text in (intro.purpose, *intro.scenarios, *intro.limits):
+            assert "情绪" not in text and "周期" not in text and "模拟" not in text, text
 
 
 def test_intro_technical_explanations_keep_master_and_transport_boundaries():
     messages = json.loads((ROOT / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
 
     assert "当前角色" in messages["panel.capintro.masterRequired"]
-    assert "模拟总开关" in messages["panel.capintro.masterRequired"]
+    assert "插件总开关" in messages["panel.capintro.masterRequired"]
     assert messages["panel.capintro.stateOn"] == "已启用"
     assert messages["panel.features.llm.direct"] == "模型服务"
     assert messages["panel.features.llm.local"] == "本地处理"

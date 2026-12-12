@@ -33,6 +33,7 @@ def test_cfg_int_tolerates_non_dict_section() -> None:
 
 def test_bad_inject_interval_n_does_not_raise(plugin_factory) -> None:
     p = plugin_factory({"inject_mode": "interval_n", "inject_interval_n": "3次"})
+    p._activity_override = {"idle": 3600, "privacy": "visible"}
     # 坏值回落默认 3：前两条不注入，第三条注入
     assert run(p._handle_new_user_message(1.0, "你好")) is False
     assert run(p._handle_new_user_message(2.0, "你好")) is False
@@ -49,93 +50,29 @@ def test_inject_interval_matches_snapshot_when_above_limit(plugin_factory) -> No
     assert p._should_inject(shard, "hello") is True
 
 
-@pytest.mark.parametrize("auto_derive", [True, False])
-def test_bad_cycle_config_survives_refresh_snapshot_and_tick(plugin_factory, auto_derive) -> None:
+def test_legacy_cycle_keys_in_config_are_ignored(plugin_factory) -> None:
+    """1.5.0 移除周期：旧配置里残留的周期键（含坏值）不报错、不进设置快照。"""
     p = plugin_factory(
         {
             "anchor_date": "",
-            "auto_derive": auto_derive,
+            "auto_derive": True,
             "cycle_length": "28days",
             "period_length": [],
             "ovulation_day": True,
             "ovulation_window": float("inf"),
+            "phases": {"menstrual": {"prompt": "旧文案"}},
         }
     )
     snapshot = p._settings_snapshot()
-    assert {key: snapshot[key] for key in (
-        "cycle_length", "period_length", "ovulation_day", "ovulation_window",
-    )} == {
-        "cycle_length": 28,
-        "period_length": 5,
-        "ovulation_day": 14,
-        "ovulation_window": 3,
-    }
-    assert p._current_phase_state() is not None
+    for key in ("anchor_date", "auto_derive", "cycle_length", "period_length", "ovulation_day", "ovulation_window"):
+        assert key not in snapshot
     assert run(p.tick()).value["injected"] is False
 
 
-def test_bad_shard_cycle_params_fall_back_to_global_settings(plugin_factory) -> None:
-    p = plugin_factory(
-        {"auto_derive": False, "cycle_length": 32, "period_length": 4, "ovulation_day": 18, "ovulation_window": 2}
-    )
-    shard = p._current_shard()
-    shard.cycle["params"] = {
-        "cycle_length": "bad",
-        "period_length": None,
-        "ovulation_day": True,
-        "ovulation_window": float("nan"),
-    }
-    assert p._effective_cycle_settings(shard) == {
-        "cycle_length": 32,
-        "period_length": 4,
-        "ovulation_day": 18,
-        "ovulation_window": 2,
-    }
-    assert p._current_phase_state(shard) is not None
-
-
 def test_settings_snapshot_tolerates_bad_values(plugin_factory) -> None:
-    p = plugin_factory(
-        {"inject_interval_n": "abc"},
-        {"default_action_minutes": "十分钟", "open_action_timeout_minutes": "x"},
-    )
+    p = plugin_factory({"inject_interval_n": "abc"})
     snap = p._settings_snapshot()
     assert snap["inject_interval_n"] == 3
-    assert snap["default_action_minutes"] == 10
-    assert snap["open_action_timeout_minutes"] == 20
-
-
-def test_open_action_timeout_zero_still_means_off(plugin_factory) -> None:
-    p = plugin_factory(None, {"open_action_timeout_minutes": 0})
-    assert p._settings_snapshot()["open_action_timeout_minutes"] == 0
-
-
-@pytest.mark.parametrize(
-    ("raw", "displayed", "age_minutes", "expired"),
-    [
-        (None, 20, 19, False),
-        (None, 20, 20, True),
-        (True, 20, 2, False),
-        ("bad", 20, 21, True),
-        (float("inf"), 20, 21, True),
-        (float("nan"), 20, 21, True),
-        (2000, 1440, 1500, True),
-        (0, 0, 2000, False),
-        (-1, 0, 2000, False),
-    ],
-)
-def test_open_action_timeout_execution_matches_snapshot(
-    plugin_factory, monkeypatch, raw, displayed, age_minutes, expired
-) -> None:
-    p = plugin_factory(None, {"open_action_timeout_minutes": raw})
-    monkeypatch.setattr(time, "time", lambda: 2_000_000_000.0)
-    shard = p._current_shard()
-    shard.mood.action = "seek_harbor"
-    shard.mood.started_at = time.time() - age_minutes * 60
-    assert p._settings_snapshot()["open_action_timeout_minutes"] == displayed
-    result = run(p._fallback_open_action_if_due(shard))
-    assert result == ("seek_harbor" if expired else "")
-    assert shard.mood.action == ("" if expired else "seek_harbor")
 
 
 def test_infinite_timeout_does_not_interrupt_supervision(plugin_factory, monkeypatch) -> None:

@@ -256,8 +256,6 @@ function DemoNote(props: DemoNoteProps) {
 function DemoScene(props: DemoSceneProps) {
   if (props.story.scene === "calendar") return <CalendarScene {...props} />
   if (props.story.scene === "activity") return <ActivityScene {...props} />
-  if (props.story.scene === "mood") return <MoodScene {...props} />
-  if (props.story.scene === "tone") return <ToneScene {...props} />
   if (props.story.scene === "fragments") return <FragmentsScene {...props} />
   if (props.story.scene === "journal") return <JournalScene {...props} />
   if (props.story.scene === "review") return <ReviewScene {...props} />
@@ -293,8 +291,7 @@ function CalendarScene(props: DemoSceneProps) {
   const { t, id, story, after } = props
   const u = (key: string) => demoUi(t, key)
   const birthday = id === "birthday"
-  const phase = id === "phase_openers"
-  const highlight = phase ? 15 : birthday ? 18 : 20
+  const highlight = birthday ? 18 : 20
   return (
     <div className="tm-demo-calendar-layout">
       <div className="tm-demo-calendar">
@@ -303,11 +300,11 @@ function CalendarScene(props: DemoSceneProps) {
           {Array.from({ length: 28 }, (_, index) => (
             <span key={index} data-target={index + 1 === highlight} data-passed={index + 1 < highlight}>
               {index + 1}
-              {index + 1 === highlight ? <i><DemoIcon name={birthday ? "gift" : phase ? "spark" : "flag"} /></i> : null}
+              {index + 1 === highlight ? <i><DemoIcon name={birthday ? "gift" : "flag"} /></i> : null}
             </span>
           ))}
         </div>
-        <div className="tm-demo-calendar-meta">{phase ? u("process") : u("once")}<span>{birthday ? u("noAge") : phase ? u("character") : "30 / 60 / 90 / 365"}</span></div>
+        <div className="tm-demo-calendar-meta">{u("once")}<span>{birthday ? u("noAge") : "30 / 60 / 90 / 365"}</span></div>
       </div>
       <div className="tm-demo-calendar-delivery">
         <div className="tm-demo-date-gate" data-enabled={after}><DemoIcon name="check" /><p>{after ? story.process : u("noHint")}</p></div>
@@ -345,46 +342,6 @@ function ActivityScene(props: DemoSceneProps) {
         <span className="tm-demo-label">{u("background")}</span><p>{permitted ? story.output : u("noHint")}</p>
         <span className="tm-demo-small-tag">{permitted ? story.example : u("continues")}</span>
       </div>
-    </div>
-  )
-}
-
-function MoodScene(props: DemoSceneProps) {
-  const { t, story, after } = props
-  const u = (key: string) => demoUi(t, key)
-  return (
-    <div className="tm-demo-mood-layout">
-      <div className="tm-demo-mood-in">
-        <div className="tm-demo-bubble tm-demo-incoming"><span className="tm-demo-label">{u("character")}</span><p>{story.input}</p></div>
-        <div className="tm-demo-tool-call" data-enabled={after}><DemoIcon name="wrench" /><span>{after ? story.process : u("continues")}</span></div>
-      </div>
-      <div className="tm-demo-mood-instrument" data-enabled={after}>
-        <div className="tm-demo-mood-dial" aria-hidden="true"><div className="tm-demo-mood-needle" /><span /><span /><span /><span /><span /></div>
-        <div className="tm-demo-mood-center"><DemoIcon name="heart" /><p>{after ? story.example : u("continues")}</p></div>
-        <div className="tm-demo-mood-history" aria-hidden="true">{[18, 27, 21, 37, 44, 39, 55, 49, 61].map((height, index) => <i key={index} style={{ height: `${height}%` }} />)}</div>
-        <span className="tm-demo-label">{story.output}</span>
-      </div>
-      <div className="tm-demo-mood-out">
-        <DemoNote label={u("result")} text={after ? story.output : u("continues")} tone={after ? "success" : "neutral"} />
-        <span className="tm-demo-clock"><DemoIcon name="clock" /><i /><span>{u("process")}</span></span>
-      </div>
-    </div>
-  )
-}
-
-function ToneScene(props: DemoSceneProps) {
-  const { t, story, after } = props
-  const u = (key: string) => demoUi(t, key)
-  return (
-    <div className="tm-demo-tone-layout">
-      <div className="tm-demo-fast-lane"><span className="tm-demo-lane-title"><DemoIcon name="chat" />{u("chat")}</span><div className="tm-demo-inline-message"><span>{story.input}</span><DemoIcon name="arrow" /><span>{u("continues")}</span><DemoIcon name="check" /></div></div>
-      <div className="tm-demo-parallel-split" aria-hidden="true"><span /><i /><span /></div>
-      <div className="tm-demo-analysis-lane" data-enabled={after}>
-        <span className="tm-demo-lane-title"><DemoIcon name="scan" />{u("background")}</span>
-        <div className="tm-demo-tone-scan"><div className="tm-demo-wave" aria-hidden="true">{[12, 26, 19, 32, 17, 37, 22, 13, 25, 15, 29, 18, 10, 20, 12].map((height, index) => <i key={index} style={{ height: `${height}px` }} />)}<span /></div><p>{after ? story.process : u("noHint")}</p></div>
-        <div className="tm-demo-analysis-result"><span className="tm-demo-label">{u("character")}</span><p>{after ? story.output : u("continues")}</p></div>
-      </div>
-      <p className="tm-demo-scene-footnote tm-demo-tone-footnote">{after ? story.example : u("noHint")}</p>
     </div>
   )
 }

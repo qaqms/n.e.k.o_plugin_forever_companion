@@ -373,7 +373,9 @@ def test_gallery_capacity_and_multiple_collisions(plugin_factory_full, tmp_path)
 def test_custom_settings_and_debug_backups_roundtrip(plugin_factory_full, tmp_path):
     plugin = attached(plugin_factory_full, tmp_path)
     plugin.config.section["fragments"]["daily_limit"] = 4
-    plugin.config.section["tide"]["phases"]["follicular"]["mood_note"] = "Custom phase note"
+    plugin.config.section["tide"]["inject_interval_n"] = 7
+    # 1.4.8 遗留的阶段文案配置：1.5.0 不再使用，但导出/校验仍须放行（LEGACY_TIDE_DEFAULTS）
+    plugin.config.section["tide"]["phases"] = {"follicular": {"mood_note": "Custom phase note"}}
     plugin.store.data.update({
         "review_stats@Alice": {"turns": 6, "tone": {"happy": 3}, "affect_samples": [0.4]},
         "weekly@Alice": [{"ts": "2024-01-01", "summary": "Legacy"}],
@@ -383,6 +385,7 @@ def test_custom_settings_and_debug_backups_roundtrip(plugin_factory_full, tmp_pa
     exported = value(run(plugin.data_backup(op="export")))
     source, _ = backup.read_archive(Path(exported["path"]).read_bytes())
     assert source["settings"]["fragments"]["daily_limit"] == 4
+    assert source["settings"]["tide"]["inject_interval_n"] == 7
     assert source["settings"]["tide"]["phases"]["follicular"]["mood_note"] == "Custom phase note"
     assert "confidence_threshold" not in source["settings"]["fragments"]
     run(plugin._backup_validate_settings(source))

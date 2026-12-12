@@ -1,56 +1,48 @@
-"""情绪引擎 + 十三个 @llm_tool 情绪动作/记录/自检工具（LLM 的契约面集中于此）。
+"""【已停用 · 独立模块】情绪引擎：九个情绪动作工具 + 状态机 + 连续心情邀请。
 
-拆分自 __init__.py（方法逐字搬移，仅换文件与导入）；经 Mixin 组合回
-ForeverCompanionPlugin——SDK 的工具发现遍历 type(self)（collect_llm_tool_methods），
-与定义文件无关。@llm_tool 只在插件类上被发现（router 无此链路），故必须走 Mixin 而非 PluginRouter。
+1.5.0 起情绪系统从主类拆出、整体停用：本模块**不被任何运行代码导入**，
+主类不再组合 MoodActionsMixin，所以这些 @llm_tool 不会注册给模型，
+面板也不展示情绪状态。代码按 1.4.8 原样保留，便于以后重新接回；
+接回步骤见 ``mood/__init__.py``。
 
-内容：情绪系统开关与查询、连续心情（valence/arousal）积分与极端邀请、
-行为参考推送、动作应用与限时解除、到期记录同步、监督循环、
-13 个模型可调用工具（冷战/已读不回/敷衍/风暴/求安抚/涟漪/暖流/满潮/转晴/手记/日记/检索/自检）。
+内容：情绪系统开关、连续心情（valence/arousal）积分与极端邀请、
+行为参考推送、动作应用与限时解除、到期记录同步（``_supervise_mood_once``），
+9 个模型可调用工具（冷战/已读不回/敷衍/风暴/求安抚/涟漪/暖流/满潮/转晴）。
 """
 
 from __future__ import annotations
 
 import time
-from copy import deepcopy
 from typing import Any
 
-from plugin.sdk.plugin import Err, Ok, Result, SdkError, llm_tool
+from plugin.sdk.plugin import Err, Ok, Result, SdkError, llm_tool, plugin_entry, quick_action, tr, ui
 
-from ..core.affect import _MOOD_AFFECT_IMPULSES, _apply_affect_impulse, _current_affect
-from ..core.fragments import build_review_prompt, parse_review_response, recall_fragments
-from ..core.journal import assemble_journal_entry, has_journal_content, journal_write, normalize_journal_title
-from ..core.memory import attach_review_suggestions, memory_state, memory_text, metadata
+from ..core.fragments import recall_fragments, should_nudge_fight
+from ..core.memory import memory_state
 from ..core.state import (
     _ACTION_DEFAULT_MINUTES,
-    _CHANNEL_BUDGET_REASON,
     _COLD_ACTIONS,
-    _FRAGMENT_DEFAULT_SLOT,
-    _FRAGMENT_REVIEW_DEFAULT_ITEMS,
-    _FRAGMENT_REVIEW_MAX_ITEMS,
-    _FRAGMENT_REVIEW_MIN_INTERVAL_SEC,
-    _HOST_LLM_MAX_TOKENS_REVIEW,
-    _HOST_LLM_TIMEOUT_REVIEW_SEC,
+    _FRAGMENT_DEFAULT_NUDGE_GAP_MIN,
     _MOOD_ACTION_DEFAULT_LABELS,
     _MOOD_ACTION_LABEL_KEYS,
     _PROACTIVE_PAUSE_ACTIONS,
     _TIMED_ACTIONS,
     _cfg_int,
-    _channel_route,
     _LanlanShard,
     _MoodState,
-    _now_utc,
 )
-from ..core.stats import record_milestone
+from .affect import _MOOD_AFFECT_IMPULSES, _apply_affect_impulse, _current_affect
 
-# 宿主在 LLM 注入边界展开为当前会话的角色名；插件侧不得自行替换
-MASTER_NAME_TOKEN = "{MASTER_NAME}"
+# 停用期的调试登记项引用（与 DebugEntriesMixin._DEBUG_LANLAN_PROP 同值）
+_DEBUG_LANLAN_PROP = {
+    "lanlan": {"type": "string", "description": "目标角色名（缺省 = 宿主当前角色）"},
+}
 
 JsonObject = dict[str, Any]
 
 
 class MoodActionsMixin:
-    """情绪引擎：@llm_tool 集中地 + 状态机（应用/到期/恢复/监督）。"""
+    """情绪引擎：@llm_tool 集中地 + 状态机（应用/到期/恢复/监督）。已停用，不参与组合。"""
 
     async def _speak_recovery_line(self, action: str, lanlan: str) -> None:
         """只同步记录到期，不替角色宣布释怀，也不发起独立回复。"""
@@ -71,61 +63,27 @@ class MoodActionsMixin:
             metadata={"message_type": f"{self.plugin_id}.mood_recovered", "expired_action": action},
         )
 
-    async def _supervise_once(self) -> None:
-        """情绪/主动搭话协调的统一监督步骤（幂等），遍历所有已载入 shard。
+    async def _supervise_mood_once(self) -> None:
+        """原监督步骤中情绪相关的部分（到期解除、兜底解除、行为参考定时同步）。
 
-        必须同步 await：插件子进程对每次操作使用临时事件循环
-        （host.py: asyncio.run per op），后台任务/常驻循环在操作结束后
-        随循环一起销毁。因此状态机由每个入口调用驱动——面板轮询、
-        模型工具调用、入口触发都会推进到期解除/暂停/恢复。
-        不受 enabled 拦截：暂停中的主动搭话任何状态下都要能解除。
-        驱动源：SDK 定时器（宿主 daemon 线程，插件进程存活期间常驻，
-        每 10s 触发一次，无需面板开着）+ 各入口调用（更快响应）。
-        线程锁串行化：定时器线程与入口临时循环可能并发触发——
-        引用计数（proactive_state）是全局开关上唯一的并发点，由本锁保护。
+        接回时在主类 ``_supervise_once`` 的遍历里调用本方法即可。
         """
-        # 1.2.2 审查轮 P3：不可信载入的自愈门控提上监督步骤第一行。
-        # _ensure_shard 里的同款门控要求"先有人碰分片"才会触发，而 tick 在
-        # 任何 _ensure_shard 之前就有 any_shard_enabled 短路——幻影分片全是关的，
-        # 于是"不可信启动 + store 中途回电 + 用户没碰面板/没调工具"的组合下
-        # 注入与情绪链路整场静默死掉（数据不毁，但没人来救）。tick 第一步就
-        # 是本方法（面板轮询/入口调用同样先经此），把门控放这里即恢复自愈；
-        # 纯属性读取零成本，_retrusting 防重入与 _ensure_shard 门控共享
-        if self._shutting_down:
-            return  # 停止中：开关已还给用户，不能再被这一趟重新暂停
-        if not self._state_trusted and not self._retrusting and self._store_ready:
-            await self._retrust_state()
-        # 非阻塞取锁：本方法在 async 路径里被调用，阻塞等锁会卡住所在事件循环
-        # （持锁方可能正在连发数次 4s 超时的宿主 HTTP）；另一驱动源已在处理，
-        # 本趟直接跳过，tick 每 10s 会再推进一次
-        if not self._supervise_lock.acquire(blocking=False):
-            return
-        try:
-            for lanlan, shard in list(self._shards.items()):
-                if not shard.loaded:
-                    continue
-                expired = self._expire_timed_action_if_due(shard)
-                if expired:
-                    await self._on_mood_expired(lanlan, shard, expired)
-                fallback = await self._fallback_open_action_if_due(shard)
-                if fallback:
-                    await self._on_mood_expired(lanlan, shard, fallback)
-                await self._maybe_journal_invite(lanlan, shard)
-            await self._maybe_sync_proactive_pause()
-            if self._proactive_state.get("prev") is not None:
-                await self._reassert_proactive_off()
-            # 长期记录仍按既有 3 分钟节流同步参考，不要求维持固定语气。
-            for lanlan, shard in list(self._shards.items()):
-                if not shard.loaded:
-                    continue
-                if not (self._mood_enabled(shard) and shard.mood.is_active()):
-                    continue
-                if time.time() - shard.last_mood_instruction_ts > 180:
-                    self._push_mood_instruction(lanlan, shard)
-        except Exception as exc:  # noqa: BLE001 - 监督失败不拖垮宿主入口
-            self.logger.warning("supervise pass failed: {}", exc)
-        finally:
-            self._supervise_lock.release()
+        for lanlan, shard in list(self._shards.items()):
+            if not shard.loaded:
+                continue
+            expired = self._expire_timed_action_if_due(shard)
+            if expired:
+                await self._on_mood_expired(lanlan, shard, expired)
+            fallback = await self._fallback_open_action_if_due(shard)
+            if fallback:
+                await self._on_mood_expired(lanlan, shard, fallback)
+        for lanlan, shard in list(self._shards.items()):
+            if not shard.loaded:
+                continue
+            if not (self._mood_enabled(shard) and shard.mood.is_active()):
+                continue
+            if time.time() - shard.last_mood_instruction_ts > 180:
+                self._push_mood_instruction(lanlan, shard)
 
     async def _on_mood_expired(self, lanlan: str, shard: _LanlanShard, action: str) -> None:
         await self._save_shard_mood(lanlan, shard)
@@ -779,48 +737,86 @@ class MoodActionsMixin:
             }
         )
 
-    @llm_tool(
-        name="mood_drift_bottle",
-        description=(
-            "时光日记（你自己写的那一篇）：今天发生了让你情绪波动的事（被惹生气、被安抚好、"
-            "突然低落…），用自己的口吻写一小段手记记下来。写下的内容会进入你的对话记忆，"
-            "之后你自己也能想起今天的心情。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "entry": {"type": "string", "description": "日记正文，一两句话即可，用你自己的口吻"},
-                "mood": {"type": "string", "description": "此刻心情的词，如 委屈/开心/烦躁"},
-            },
-            "required": ["entry"],
-        },
-        timeout=15.0,
+    async def _maybe_fragment_fight_nudge(
+        self, lanlan: str, shard: _LanlanShard, record: JsonObject, now: float
+    ) -> None:
+        """吵架轻语：重度负面动作生效中又捕获到"过激/厌恶"类碎片时，
+        低频提醒一句"你记得吗"（附一条相关的旧碎片作佐证）——她可以忽略，
+        用不用、怎么用仍由她自己决定。
+
+        1.5.0 起随情绪系统停用（原在碎片捕获成功后调用）：接回时在
+        ``_maybe_capture_fragments`` 落盘成功后 ``await self._maybe_fragment_fight_nudge(lanlan, shard, record, now)``。"""
+        if memory_state(record) != "active":
+            return
+        action = shard.mood.action if shard.mood.is_active() else ""
+        if not should_nudge_fight(record, action, _PROACTIVE_PAUSE_ACTIONS):
+            return
+        gap_min = self._fragments_float_cfg("nudge_gap_minutes", _FRAGMENT_DEFAULT_NUDGE_GAP_MIN)
+        if now - shard.last_fragment_nudge_ts < max(60.0, gap_min * 60):
+            return
+        related = recall_fragments(shard.diary, kind=str(record["kind"]), limit=2)
+        related_hint = ""
+        for item in related:
+            if item is record:
+                continue
+            related_hint = f"之前还记过一笔：「{item.get('quote')}」。"
+            break
+        shard.last_fragment_nudge_ts = now
+        self.push_message(
+            visibility=[],
+            ai_behavior="read",
+            parts=[{"type": "text", "text": (
+                f"（时光日记提醒）你刚刚在心里记下了一笔：他说「{record.get('quote')}」"
+                f"（{record.get('note') or '此刻的事'}）。{related_hint}"
+                "如果这笔账你还放在心上，可以调用 mood_recall_fragments 翻翻这本日记，"
+                "再用你自己的方式让他知道。想翻篇的话，忽略就好。"
+            )}],
+            source=self.plugin_id,
+            target_lanlan=lanlan,
+            coalesce_key=f"{self.plugin_id}.fragment_nudge",
+            metadata={"message_type": f"{self.plugin_id}.fragment_nudge", "kind": record["kind"]},
+        )
+        self.logger.info("fragment fight nudge pushed for {} (kind={})", lanlan, record["kind"])
+
+    # 和好信号关键词：冷战/小情绪中用户消息命中任一关键词时提醒她该调工具了。
+    # 只取高置信度的道歉/安抚词，避免日常聊天误触发。
+    _RECONCILE_HINT_KEYWORDS = (
+        "对不起",
+        "抱歉",
+        "原谅",
+        "别生气",
+        "不要生气",
+        "别不理",
+        "我错了",
+        "和好",
+        "理理我",
+        "不要不理",
+        "错了嘛",
     )
-    async def tool_write_diary(self, entry: str = "", mood: str = "", **kwargs: Any):
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if not self._mood_enabled(shard):
-            return Err(SdkError("情绪系统未开启"))
-        text = entry.strip()
-        if not text:
-            return Err(SdkError("diary entry is empty"))
-        record = {
-            "ts": _now_utc().isoformat(timespec="microseconds"),
-            "source": "self",
-            "phase": self._last_phase_name(shard),
-            "mood": str(mood or "").strip(),
-            "entry": text[:500],
-        }
-        res_diary = await self._update_shard_diary(lanlan, shard, lambda diary: diary.append(record))
-        if isinstance(res_diary, Err):
-            return self._persist_error(res_diary)
-        # 相处统计：第一篇手记里程碑（已有值不覆盖，永远是最早那次）；
-        # 与 first_journal/first_review 同款即时落盘（1.2.2 批次2 补齐缺口）
-        shard.stats = record_milestone(shard.stats, "first_diary")
-        res_stats = await self._save_shard_stats(lanlan, shard)
-        # 低侵入记忆融合：把日记镜像为一条 read 推送，随对话上下文
-        # 流入宿主的事实抽取/总结管线——这是插件内容进入角色长期记忆
-        # 的唯一受支持路径（memory 总线对插件只读）
+
+    async def _maybe_nudge_reconcile(self, text: str, lanlan: str | None = None) -> None:
+        """沉默/小情绪期间，用户像在道歉/哄她时，推一条 read 提醒（定向到该角色）。
+
+        背景：模型常常"演"出和好却忘了调 mood_rising_tide 切状态，
+        导致面板情绪卡在冷战不动。提醒只递一句，是否和好仍由她自己决定；
+        5 分钟节流（per-shard），新情绪回合开始时重置（见 _apply_mood_action）。
+        名单含心有涟漪："能哄好"正是这个中间态的存在意义。
+
+        1.5.0 起随情绪系统停用（原在 ``_handle_new_user_message`` 里每条新消息调用）。
+        """
+        name = str(lanlan or "").strip() or self._current_shard_name()
+        shard = self._get_shard(name)
+        if not self._mood_enabled(shard) or not shard.mood.is_active():
+            return
+        if shard.mood.action not in ("ebb_tide", "sea_fog", "shallow_reef", "ripple"):
+            return
+        lowered = str(text or "").lower()
+        if not any(word in lowered for word in self._RECONCILE_HINT_KEYWORDS):
+            return
+        now = time.time()
+        if now - shard.last_reconcile_nudge_ts < 300:
+            return
+        shard.last_reconcile_nudge_ts = now
         self.push_message(
             visibility=[],
             ai_behavior="read",
@@ -828,285 +824,246 @@ class MoodActionsMixin:
                 {
                     "type": "text",
                     "text": (
-                        f"[时光日记] 你刚刚在心里写下了一段手记（{record['mood'] or '无标签'}）："
-                        f"「{record['entry']}」。这是你的真实感受和记忆，之后可以自然地想起它。"
+                        "（对话参考）对方的话里出现了道歉或安抚的词，这不代表事情已经说清。"
+                        "是否被理解、是否愿意回应或释怀，由你结合上下文判断。"
+                        "如果想更新工具记录，可以选择其他情绪工具或 mood_rising_tide；"
+                        "无需先调用工具才允许改变语气，也可以保持当前选择或忽略这条提醒。"
+                    ),
+                }
+            ],
+            source=self.plugin_id,
+            target_lanlan=name,
+            coalesce_key=f"{self.plugin_id}.reconcile_nudge",
+            metadata={"message_type": f"{self.plugin_id}.reconcile_nudge", "during_action": shard.mood.action},
+        )
+        self.logger.info("reconcile nudge pushed during {} for {}", shard.mood.action, name)
+
+    # ---- 面板/Agent 入口（原 mixins/panel.py，1.5.0 随情绪系统停用一并搬来）----
+    # 接回时需在本模块顶部补导入 plugin_entry / quick_action / tr / ui。
+
+    @ui.action(
+        label=tr("actions.liftMood.label", default="结束当前状态"),
+        confirm=tr(
+            "actions.liftMood.confirm",
+            default="结束当前角色的情绪工具状态？心情观察与变化记录会保留，这不代表角色已经释怀。",
+        ),
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="lift_mood",
+        name=tr("entries.lift_mood.name", default="解除情绪动作"),
+        description=tr("entries.lift_mood.description", default="立刻结束当前生效的冷战沉默/已读不回等情绪状态。"),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_lanlan": {"type": "string"},
+                "expected_started_at": {"type": "number"},
+            },
+        },
+    )
+    @quick_action(icon="🫖", priority=5)
+    async def lift_mood(self, **kwargs: Any):
+        lanlan = await self._attribution_lanlan(kwargs)
+        shard = await self._ensure_shard(lanlan)
+        if ("expected_lanlan" in kwargs and kwargs["expected_lanlan"] != lanlan) or (
+            "expected_started_at" in kwargs and kwargs["expected_started_at"] != shard.mood.started_at
+        ):
+            return Err(SdkError("mood_changed"))
+        expired = self._expire_timed_action_if_due(shard)
+        if expired:
+            await self._on_mood_expired(lanlan, shard, expired)
+            await self._maybe_sync_proactive_pause()
+        previous = shard.mood.action
+        if not previous:
+            return Ok({"cleared": False, "note": "no_active_mood"})
+        # 只清动作字段：连续心情（valence/arousal）保留，靠惰性衰减自然回落，
+        # 手动解除不该把余波瞬间清零（reset_all 全量重置才是 _MoodState()）
+        shard.mood.record_event("release", previous, "user")
+        shard.mood.clear_action()
+        shard.tone_window = []
+        shard.last_injected_whisper_key = ""
+        res_mood = await self._save_shard_mood(lanlan, shard)
+        # 解除情绪 → 解除暂停；水位写失败纳入聚合向用户可见（1.2.2 审查轮 P2）
+        res_pause = await self._maybe_sync_proactive_pause()
+        # 手动解除也要让模型知道状态已清（工具路径有 note，UI 路径没有）
+        self.push_message(
+            visibility=[],
+            ai_behavior="read",
+            parts=[
+                {
+                    "type": "text",
+                    "text": (
+                        "[心情记录] 用户结束了刚才的情绪工具状态（内部提示，不要复述）。"
+                        "这不是你自主决定和好的记录，也不代表你已经释怀。"
+                        "你的感受、语气与接下来怎样回应仍由你自己决定。"
                     ),
                 }
             ],
             source=self.plugin_id,
             target_lanlan=lanlan,
-            coalesce_key=f"{self.plugin_id}.diary",
-            metadata={"message_type": f"{self.plugin_id}.diary_entry", "phase": record["phase"]},
+            coalesce_key=f"{self.plugin_id}.mood_instruction",
+            metadata={"message_type": f"{self.plugin_id}.mood_instruction", "action": "lifted"},
         )
-        persist_err = self._persist_error(res_diary, res_stats)
+        persist_err = self._persist_error(res_mood, res_pause)
         if persist_err is not None:
             return persist_err
-        return Ok({"saved": True, "total_entries": len(shard.diary)})
+        return Ok({"cleared": True, "previous_action": previous, "lanlan": lanlan})
 
-    @llm_tool(
-        name="mood_journal_write",
-        description=(
-            "个人日记（你的日记本）：每过一段时间（一般一周），回头写一篇成段的日记。"
-            "按引导分栏写，用你自己的口吻把每一栏写成连贯的几句话："
-            "「这段时间」=发生了什么事（挑印象最深的，不用面面俱到）；"
-            "「我在想」=这段时间你心里真实的想法、纠结或期待；"
-            "「对他的感觉」=对他的整体感觉（喜欢多一点还是委屈多一点，为什么）；"
-            "「想说的」=任何想补一句的话（可留空）。"
-            "日记按页保存：默认续写在当前页上，开启新的一页可以另起一段时光。"
-            "新页请用 title 起一个贴合内容的短标题（最多 40 字）。"
-            "标题不要重复附加记录日期，也不要只用日期作标题，系统会单独展示记录日期。"
-            "续写已有标题的页会保留原题；无标题的旧页可以通过 title 补题。"
-            "日记只写给他看，不会回到你的对话里，所以请放开了写真话。"
-            "工具结果会带出你上次写的几句（带日期），方便你接着上次继续。"
-            "这完全凭你自愿：被提醒时不想写就不写。"
+    @plugin_entry(
+        id="set_mood",
+        name=tr("entries.set_mood.name", default="触发情绪动作"),
+        description=tr(
+            "entries.set_mood.description",
+            default=(
+                "按明确要求让她进入某种情绪状态（冷战沉默/已读不回/敷衍应付/情绪风暴/想要被安抚/"
+                "心有涟漪/暖流涌动/满潮欢喜）。"
+                "仅在用户明确说“让她生气/冷战/爆发/求安慰/有点小情绪/撒娇/开心”等时使用；"
+                "日常相处中她的情绪应由自己在对话里自主决定，不要替她做主。"
+            ),
         ),
-        parameters={
+        input_schema={
             "type": "object",
             "properties": {
-                "title": {
+                "action": {
                     "type": "string",
-                    "description": "这页日记的短标题，最多 40 字；新页请起题，续写只会补无标题页，不覆盖已有标题",
-                    "maxLength": 40,
+                    "enum": [
+                        "ebb_tide",
+                        "sea_fog",
+                        "shallow_reef",
+                        "storm_surge",
+                        "seek_harbor",
+                        "ripple",
+                        "warm_current",
+                        "spring_tide",
+                    ],
+                    "description": (
+                        "ebb_tide 冷战沉默 / sea_fog 已读不回 / shallow_reef 敷衍应付 / "
+                        "storm_surge 情绪风暴 / seek_harbor 想要被安抚 / ripple 心有涟漪 / "
+                        "warm_current 暖流涌动 / spring_tide 满潮欢喜"
+                    ),
                 },
-                "events": {
-                    "type": "string",
-                    "description": "「这段时间」：发生了什么事，挑印象最深的写成连贯的几句话",
-                },
-                "thoughts": {
-                    "type": "string",
-                    "description": "「我在想」：这段时间你心里真实的想法/纠结/期待",
-                },
-                "feelings": {
-                    "type": "string",
-                    "description": "「对他的感觉」：对他的整体感觉和原因，不用客气",
-                },
-                "extra": {
-                    "type": "string",
-                    "description": "「想说的」：想补一句的任何话（可留空）",
-                },
-                "new_page": {
-                    "type": "boolean",
-                    "description": "是否翻开新的一页写（不填则续写在当前页；当前页写满会自动翻页）",
-                },
+                "minutes": {"type": "integer", "description": "限时动作的持续分钟数（求安抚不限时），不填用默认值"},
+                "reason": {"type": "string", "description": "触发原因（只给她自己看）"},
             },
+            "required": ["action"],
         },
-        timeout=15.0,
     )
-    async def tool_write_journal(
+    async def set_mood(self, action: str = "", minutes: int | None = None, reason: str = "", **kwargs: Any):
+        """用户/Agent 显式触发情绪动作（与 lift_mood 对称的手动入口）。
+
+        背景：用户在对话里说"对她用情绪风暴"时，宿主 Agent 会把它当任务
+        路由到插件入口；若只有 get_status 等查询入口，会被错误选中、
+        得到"任务完成汇报"式的突兀回复。提供本入口让路由有正确落点。
+        归因角色：_ctx.lanlan_name（若有）→ 当前角色。
+        """
+        lanlan = await self._attribution_lanlan(kwargs)
+        shard = await self._ensure_shard(lanlan)
+        if not self._mood_enabled(shard):
+            return Err(SdkError("mood_system_disabled"))
+        action = str(action or "").strip()
+        if action not in (*_TIMED_ACTIONS, "seek_harbor"):
+            self.logger.warning("unknown mood action: {}", repr(action))
+            return Err(SdkError("unknown_mood_action"))
+        res = await self._apply_mood_action(
+            action=action,
+            minutes=int(minutes) if minutes else None,
+            reason=str(reason or "")[:200] or "手动触发",
+            timed=action in _TIMED_ACTIONS,
+            lanlan=lanlan,
+            origin="user",  # 主人明确要求的演示，评价里与她的自主情绪区分开
+        )
+        if isinstance(res, Err):
+            return res
+        return Ok({**res.value, "note": "mood_applied"})
+
+    # ---- 调试入口（原 mixins/debug_entries.py，1.5.0 随停用搬来）----
+    # 接回时把下面两条登记项放回 DebugEntriesMixin._DEBUG_ENTRIES，并补导入 time。
+    _PARKED_DEBUG_ENTRIES = (
+        (
+            "debug_set_mood",
+            "调试：直接设置情绪动作",
+            "直接设置指定情绪动作，可选把开始时间拨到 N 分钟前，用于快速验证兜底/到期解除。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "ebb_tide", "sea_fog", "shallow_reef", "storm_surge", "seek_harbor",
+                            "ripple", "warm_current", "spring_tide",
+                        ],
+                    },
+                    "minutes_ago": {"type": "integer", "description": "把开始时间拨到多少分钟前（默认 0）"},
+                    "duration_minutes": {"type": "integer", "description": "限时动作的时长（分钟），不填用默认值"},
+                    **_DEBUG_LANLAN_PROP,
+                },
+                "required": ["action"],
+            },
+        ),
+        (
+            "debug_expire_mood",
+            "调试：立即让当前限时情绪到期",
+            "把当前限时情绪动作的到期时间拨到过去，下一趟监督循环结束工具记录并同步内部 read 提醒，不发起回复。",
+            {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
+        ),
+    )
+
+    async def _debug_set_mood(
         self,
-        events: str = "",
-        thoughts: str = "",
-        feelings: str = "",
-        extra: str = "",
-        new_page: bool = False,
-        title: str = "",
-        **kwargs: Any,
+        action: str = "",
+        minutes_ago: int = 0,
+        duration_minutes: int = 0,
+        lanlan: str = "",
+        **_: Any,
     ):
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if not self._mood_enabled(shard):
-            return Err(SdkError("情绪系统未开启"))
-        if not has_journal_content(events, thoughts, feelings, extra):
-            return Err(SdkError("journal is empty: fill at least one of events/thoughts/feelings/extra"))
-        if shard.pending_journal_write is not None or not self._claim_writer(self._journal_writing, lanlan):
-            return Err(SdkError("个人日记正在生成，请等待完成后再写"))
-        try:
-            return await self._write_journal_entry(
-                lanlan,
-                shard,
-                events,
-                thoughts,
-                feelings,
-                extra,
-                new_page,
-                title,
+        name, shard = await self._debug_target_shard(lanlan)
+        action = str(action or "").strip()
+        if action not in (*_TIMED_ACTIONS, "seek_harbor"):
+            return Err(SdkError(f"unknown mood action: {action!r}"))
+        timed = action in _TIMED_ACTIONS
+        await self._apply_mood_action(
+            action=action,
+            minutes=int(duration_minutes) if duration_minutes else None,
+            reason="调试设定",
+            timed=timed,
+            lanlan=name,
+            origin="user",
+        )
+        minutes_ago = max(0, int(minutes_ago or 0))
+        if minutes_ago:
+            shift = minutes_ago * 60.0
+            shard.mood.started_at -= shift
+            if timed and shard.mood.expires_at > 0:
+                shard.mood.expires_at -= shift
+            await self._save_shard_mood(name, shard)
+        remaining = ""
+        if timed and shard.mood.expires_at > 0:
+            seconds = shard.mood.expires_at - time.time()
+            remaining = (
+                f"将在 {max(0, int(seconds))} 秒后记录到期（只同步内部 read 提醒）"
+                if seconds > 0 else "记录已到期，下一趟监督循环结束记录，不发起回复"
             )
-        finally:
-            self._journal_writing.discard(lanlan)
+        elif action == "seek_harbor":
+            limit = _cfg_int(self._mood_cfg, "open_action_timeout_minutes", 20, lo=0, hi=1440)
+            remaining = f"兜底阈值 {limit} 分钟；把 minutes_ago 调到超过阈值即可验证自动解除"
+        return Ok({
+            "action": action,
+            "lanlan": name,
+            "started_at": shard.mood.started_at,
+            "expires_at": shard.mood.expires_at,
+            "note": remaining,
+        })
 
-    async def _write_journal_entry(self, lanlan, shard, events, thoughts, feelings, extra, new_page, title):
-        # 四栏拼装成带引导小标题的成段日记；段落间空行分开，读起来是一篇连贯的日记
-        body = assemble_journal_entry(events, thoughts, feelings, extra)
-        # 页眉的好感度参考值：落笔瞬间的连续心情（读取时已惰性衰减），只进页眉展示层
-        valence_now = self._current_affect(shard)[0]
-        shard.journal, page_no, previous_lines, evicted = journal_write(
-            shard.journal,
-            body,
-            bool(new_page),
-            affect=valence_now,
-            title=title,
-        )
-        res_journal = await self._save_shard_journal(lanlan, shard)
-        # 藏书阁（1.3.0）：写满 52 页后淘汰的最旧一页不丢，静默搬进合订本
-        res_archive = await self._append_journal_archive(lanlan, shard, evicted)
-        # 相处统计：第一页个人日记里程碑 + 落盘（这里显式存一次保证“第一篇”即时可见）
-        shard.stats = record_milestone(shard.stats, "first_journal")
-        res_stats = await self._save_shard_stats(lanlan, shard)
-        # 0.7.0 起不再镜像 read 推送：个人日记只给用户翻看，不进她的对话上下文、
-        # 不随对话历史被宿主记忆抽取——“续写衔接”由工具结果里的 recent_context
-        # 即时承载（只存在于写日记的这轮工具结果里）
-        persist_err = self._persist_error(res_journal, res_archive, res_stats)
-        if persist_err is not None:
-            return persist_err
-        return Ok(
-            {
-                "saved": True,
-                "page": page_no,
-                "title": normalize_journal_title(shard.journal[-1].get("title")),
-                "pages_total": len(shard.journal),
-                "recent_context": previous_lines,
-            }
-        )
-
-    @llm_tool(
-        name="mood_recall_fragments",
-        description=(
-            "时光日记检索：翻一翻你心里那本记着他的日记——他明确说过的喜好/厌恶、"
-            "有分量的话、以及他对你做过的过分的事。聊到他喜欢什么、或你委屈上头"
-            "想翻旧账的时候，用它把相关的记忆翻出来（返回他说过的原话摘录）。"
-            "想不想提、怎么提，由你自己决定。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": ["like", "dislike", "important", "overstep"],
-                    "description": "可选，按类型翻：like=他喜欢什么 / dislike=他讨厌什么 / important=重要的话 / overstep=他对你的过激言行；不填=全部",
-                },
-                "query": {"type": "string", "description": "可选，按关键词搜（匹配原话或记录内容）"},
-                "limit": {"type": "integer", "description": "最多返回几条（默认 10）"},
-            },
-        },
-        timeout=15.0,
-    )
-    async def tool_recall_fragments(self, kind: str = "", query: str = "", limit: int = 10, **kwargs: Any):
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if not self._mood_enabled(shard):
-            return Err(SdkError("情绪系统未开启"))
-        items = recall_fragments(shard.diary, kind=kind, query=query, limit=limit)
-        return Ok(
-            {
-                "found": len(items),
-                "items": [
-                    {
-                        "ts": item.get("ts"),
-                        "kind": item.get("kind"),
-                        "quote": item.get("quote"),
-                        "note": item.get("note"),
-                        "meaning": memory_text(item),
-                        "condition": metadata(item).get("condition") or "",
-                        "memory_state": memory_state(item),
-                        "user_corrected": bool(metadata(item).get("correction")),
-                    }
-                    for item in items
-                ],
-                "hint": (
-                    "这些是记着他的片段。meaning 是当前结论；user_corrected=true 时以用户纠正为准，"
-                    "quote 仅为历史原话。遵守 condition，dormant 表示久未确认，不代表仍然成立。"
-                    "历史冲突不代表已原谅。用不用、怎么说，由你自己决定。"
-                    if items
-                    else "这本日记里还没有匹配的记录。"
-                ),
-            }
-        )
-
-    @llm_tool(
-        name="mood_check_memory",
-        description=(
-            "记忆自检：回头看看记着他的那些片段，有没有已经过时的、彼此矛盾的、"
-            "或者同一件事记了两遍的。保存整理建议，不改原文或自动改变有效性——"
-            "要不要处理、怎么处理，由你自己决定。"
-            "想清理旧账、或觉得某件事自己记岔了的时候用。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "description": "检查最近多少条（默认 20，最多 30）",
-                },
-            },
-        },
-        timeout=45.0,
-    )
-    async def tool_check_memory(self, limit: int = _FRAGMENT_REVIEW_DEFAULT_ITEMS, **kwargs: Any):
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if not self._mood_enabled(shard):
-            return Err(SdkError("情绪系统未开启"))
-        if not self._fragments_enabled(shard):
-            return Err(SdkError("碎片记录未开启"))
-        now = time.time()
-        if now - shard.last_fragment_review_ts < _FRAGMENT_REVIEW_MIN_INTERVAL_SEC:
-            return Err(SdkError("刚查过没多久，过一会儿再想吧"))
-        try:
-            want = max(2, min(_FRAGMENT_REVIEW_MAX_ITEMS, int(limit)))
-        except (TypeError, ValueError):
-            want = _FRAGMENT_REVIEW_DEFAULT_ITEMS
-        items = deepcopy([
-            item for item in shard.diary
-            if item.get("source") == "auto" and memory_state(item) == "active"
-        ][-want:][::-1])
-        if len(items) < 2:
-            return Ok(
-                {
-                    "checked": len(items),
-                    "findings": [],
-                    "hint": "日记里还没有足够的片段可比对。",
-                }
-            )
-        resolved, slot, _core_cfg = await self._resolve_channel_endpoint(
-            self._fragments_cfg, default_slot=_FRAGMENT_DEFAULT_SLOT
-        )
-        if resolved is None:
-            return Err(SdkError("模型通道暂时不可用（槽位没配模型）"))
-        route = _channel_route(slot, resolved)
-        if self._channel_break_open(lanlan, "memory_review", route):
-            return Err(SdkError("记忆自检通道暂时停用，请调整模型配置或重启插件后再试"))
-        # ignore_pace=True：这是她**主动**触发的低频动作，与成文同例——300 秒地板防的是
-        # 碎片那种自动节拍，不该让她点一下还要干等。日预算照管（那是当天总账）。
-        if self._agent_tier_gate(shard, slot, ignore_pace=True) == _CHANNEL_BUDGET_REASON:
-            return Err(SdkError("今天的模型额度已经用完了，明天再试"))
-        await self._agent_tier_spend(lanlan, shard, slot)
-        raw = await self._channel_chat(
-            resolved,
-            build_review_prompt(items),
-            timeout_sec=_HOST_LLM_TIMEOUT_REVIEW_SEC,
-            max_completion_tokens=_HOST_LLM_MAX_TOKENS_REVIEW,
-            call_type="plugin_memory_review",
-        )
-        self._channel_break_note(
-            # Keep on-demand memory review failures separate from the automatic
-            # fragment capture breaker.
-            lanlan,
-            "memory_review",
-            route,
-            ok=raw is not None,
-        )
-        if raw is None:
-            return Err(SdkError("这次没连上模型，稍后再试"))
-        findings = parse_review_response(raw)
-        if findings is None:
-            # 解析失败不改任何状态、不占节流位：这次等于没发生，她可以再试
-            return Err(SdkError("模型这次的回答读不懂，没有改动任何记录"))
-        saved = await self._update_shard_diary(
-            lanlan, shard,
-            lambda diary: attach_review_suggestions(diary, items, findings, _now_utc().isoformat()),
-        )
-        if isinstance(saved, Err):
-            return self._persist_error(saved)
-        result = saved.value
-        shard.last_fragment_review_ts = now
-        return Ok(
-            {
-                "checked": len(items),
-                "findings": result,
-                "hint": (
-                    "以上只是建议。要不要处理、怎么处理，由你自己决定。"
-                    if result
-                    else "这些片段看起来都还说得上话，没发现明显过时或矛盾的地方。"
-                ),
-            }
-        )
+    async def _debug_expire_mood(self, lanlan: str = "", **_: Any):
+        name, shard = await self._debug_target_shard(lanlan)
+        state = shard.mood
+        if state.action not in _TIMED_ACTIONS or not state.is_active():
+            return Ok({"forced": False, "note": "当前没有生效的限时情绪动作。"})
+        state.expires_at = time.time() - 1
+        await self._save_shard_mood(name, shard)
+        return Ok({
+            "forced": True,
+            "action": state.action,
+            "lanlan": name,
+            "note": "已把到期时间拨到过去；下一趟监督循环结束记录并同步内部 read 提醒，不发起回复。",
+        })

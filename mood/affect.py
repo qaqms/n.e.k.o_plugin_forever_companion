@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import time
 
-from .state import (
+from ..core.state import (
     _AFFECT_AROUSAL_TAU_SEC,
     _AFFECT_VALENCE_TAU_SEC,
     _TONE_AFFECT_AROUSAL_STEP,

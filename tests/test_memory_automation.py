@@ -479,7 +479,8 @@ def test_clarification_is_relevant_directed_bounded_and_persistent(plugin_factor
     assert other.diary[0]["memory"]["confirmations"] == 1
 
 
-@pytest.mark.parametrize("mode", ["unrelated", "pinned", "paused", "overstep", "negative_mood", "switched"])
+# 1.5.0 情绪系统停用：原 negative_mood（负面情绪期间不追问）一档随之移除
+@pytest.mark.parametrize("mode", ["unrelated", "pinned", "paused", "overstep", "switched"])
 def test_clarification_does_not_interrupt_or_override_user_choices(plugin_factory_full, monkeypatch, mode):
     plugin, shard, _, _ = prepare(plugin_factory_full, monkeypatch, [record(pending=True)])
     text = "Coffee"
@@ -489,11 +490,6 @@ def test_clarification_does_not_interrupt_or_override_user_choices(plugin_factor
         shard.diary[0]["memory"][mode] = True
     elif mode == "overstep":
         shard.diary[0]["kind"] = "overstep"
-    elif mode == "negative_mood":
-        import time
-        shard.mood.action = "storm_surge"
-        shard.mood.started_at = time.time()
-        shard.mood.expires_at = time.time() + 600
     else:
         async def switched():
             return "Other"

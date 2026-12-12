@@ -64,9 +64,7 @@ export function GuideCard(props: {
 // 面板未更新时的容忍面，与全插件"坏数据宽容"纪律一致）
 function guideItemLabel(t: TFunc, item: GuideItem): string {
   const id = String(item.id || "")
-  if (id === "rhythm") return t("panel.guide.item.rhythm", { defaultValue: "开启模拟总开关" })
-  if (id === "anchor") return t("panel.guide.item.anchor", { defaultValue: "确认周期起点" })
-  if (id === "mood") return t("panel.guide.item.mood", { defaultValue: "情绪系统已开启" })
+  if (id === "rhythm") return t("panel.guide.item.rhythm", { defaultValue: "开启插件总开关" })
   if (id === "channels") return t("panel.guide.item.channels", { defaultValue: "配置可用的模型通道" })
   if (id === "together") return t("panel.guide.item.together", { defaultValue: "开始聊天，留下相处记录" })
   return id

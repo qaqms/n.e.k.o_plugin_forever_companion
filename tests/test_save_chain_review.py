@@ -1,5 +1,5 @@
 """1.2.2 审查轮回归：外观/图库并入统一出口（P1）、主动搭话水位原子化（P2）、
-不可信会话的 tick 自愈门控（P3）、随机锚点可信即落盘（P4）。
+不可信会话的 tick 自愈门控（P3）。（原 P4 随机默认锚点随 1.5.0 周期移除一并删除。）
 
 背景（对 1.2.2 批次1/2 的复核发现）：
 - P1 图库/外观当年直连 self.store.set/get/delete 绕过 _store_write：未通电期间
@@ -11,7 +11,6 @@
 - P3 _ensure_shard 的中途通电门控要求"先有人碰分片"，而 tick 在碰到分片之前就有
   any_shard_enabled 短路——不可信启动 + store 中途回电 + 用户没碰面板 = 注入与
   情绪链路整场静默死掉；
-- P4 随机默认锚点只写内存，注释却自相矛盾地声称"立即落盘固化"。
 
 修复后的契约（本文件锁死）：
 1. 外观/图库读写全部经 _store_write / _store_read / _store_delete：未通电留
@@ -126,6 +125,8 @@ class _RecLogger:
     debug = error = info
 
 
+# 分片 cycle@ 仍承载按角色总开关；anchor_date/advance_days 等是 1.4.8 遗留字段，
+# 1.5.0 不再读取，但必须原样保留（不迁移、不丢数据）
 _ENABLED_CYCLE = {
     "enabled": True,
     "anchor_date": "2026-08-01",
@@ -174,8 +175,14 @@ class _ProactiveHttp:
 # ---------------------------------------------------------------------------
 
 
+def _stub_active(p, names):
+    """1.5.0 起情绪系统停用、_mood_active_lanlans 恒为空；暂停/恢复水位机制保留
+    （还原 1.4.8 留下的暂停态，接回情绪时复用），这里直接指定"需要暂停的角色集"驱动它。"""
+    p._mood_active_lanlans = lambda: list(names)
+
+
 def test_pause_writes_watermark_before_flipping_master(tm, boot_factory):
-    """水位真失败（disk full）→ 总开关原封未动、工具入口回 Err、下趟监督自动补暂停。
+    """水位真失败（disk full）→ 总开关原封未动、同步回 Err、下趟同步自动补暂停。
 
     回退修复（旧顺序：先翻开关→存水位→丢弃结果）时：posts 里会出现 False 翻转、
     入口假报 Ok、盘上无水位——正是"重启后总开关永久卡死"的现场。
@@ -185,14 +192,14 @@ def test_pause_writes_watermark_before_flipping_master(tm, boot_factory):
     )
     http = _ProactiveHttp(master=True)
     p = _boot(tm, boot_factory, store, http=http)
+    _stub_active(p, ["default"])
 
-    res = run(p.tool_cold_violence(minutes=10, reason="生气了", _ctx={"lanlan_name": "default"}))
+    res = run(p._maybe_sync_proactive_pause())
 
     assert isinstance(res, tm.Err) and str(res.error) == "persist_failed"
     assert http.posts == [], "水位没落盘就绝不能翻宿主总开关（不制造无据可查的关闭）"
     assert p._proactive_state["prev"] is None, "失败的水位标记必须撤销（不落错误快照）"
     assert "proactive_state" not in store.data
-    assert p._get_shard("default").mood.action == "ebb_tide", "情绪动作本身仍当场生效"
 
     # 写通道恢复 → 下一趟同步先持久水位、再翻开关、最后补 paused_by 水位
     store._fail_set.clear()
@@ -204,14 +211,15 @@ def test_pause_writes_watermark_before_flipping_master(tm, boot_factory):
 
 
 def test_pause_false_watermark_records_user_choice_without_flipping(tm, boot_factory):
-    """master 本来就关着：记 False 水位（"这是用户自己的选择"的凭据）且不翻开关、入口 Ok。"""
+    """master 本来就关着：记 False 水位（"这是用户自己的选择"的凭据）且不翻开关。"""
     store = _ErrStore(tm, initial={"cycle@default": dict(_ENABLED_CYCLE)})
     http = _ProactiveHttp(master=False)
     p = _boot(tm, boot_factory, store, http=http)
+    _stub_active(p, ["default"])
 
-    res = run(p.tool_cold_violence(minutes=5, reason="小闹", _ctx={"lanlan_name": "default"}))
+    res = run(p._maybe_sync_proactive_pause())
 
-    assert isinstance(res, tm.Ok)
+    assert res is None
     assert http.posts == [], "用户原本就关着：不该有任何写开关动作"
     assert store.data["proactive_state"]["prev"] == {"master": False}
 
@@ -222,17 +230,19 @@ def test_pause_false_watermark_records_user_choice_without_flipping(tm, boot_fac
 
 
 def test_resume_restores_master_before_clearing_watermark(tm, boot_factory):
-    """解除情绪：先恢复总开关再清水位。清除写失败 → 入口 Err、盘上水位保留（可重试），
+    """解除暂停：先恢复总开关再清水位。清除写失败 → 同步回 Err、盘上水位保留（可重试），
     但开关已经回到用户手里——不存在"关了没人恢复"的反向死局。"""
     store = _ErrStore(tm, initial={"cycle@default": dict(_ENABLED_CYCLE)})
     http = _ProactiveHttp(master=True)
     p = _boot(tm, boot_factory, store, http=http)
-    run(p.tool_cold_violence(minutes=10, reason="生气了", _ctx={"lanlan_name": "default"}))
+    _stub_active(p, ["default"])
+    run(p._maybe_sync_proactive_pause())
     assert http.master is False and store.data["proactive_state"]["prev"] == {"master": True}
 
-    # 模拟清除水位的落盘失败：解除情绪走 lift_mood
+    # 模拟清除水位的落盘失败
     store._fail_set.add("proactive_state")
-    res = run(p.lift_mood(_ctx={"lanlan_name": "default"}))
+    _stub_active(p, [])
+    res = run(p._maybe_sync_proactive_pause())
 
     assert isinstance(res, tm.Err) and str(res.error) == "persist_failed"
     assert http.master is True, "开关恢复先于水位清除：失败也不能把用户留在关闭态"
@@ -241,6 +251,25 @@ def test_resume_restores_master_before_clearing_watermark(tm, boot_factory):
     # 写通道恢复 → 后续同步把残留的旧水位补清（重启路径读到也只是幂等再恢复一次）
     store._fail_set.clear()
     run(p._maybe_sync_proactive_pause())
+    assert store.data["proactive_state"]["prev"] is None
+    assert store.data["proactive_state"]["paused_by"] == []
+
+
+def test_upgrade_restores_switch_paused_by_legacy_mood(tm, boot_factory):
+    """1.4.8 情绪生效期间升级：盘上留着暂停水位，1.5.0 不再暂停 → 同步即把开关还给用户。"""
+    store = _ErrStore(
+        tm,
+        initial={
+            "cycle@default": dict(_ENABLED_CYCLE),
+            "proactive_state": {"prev": {"master": True}, "paused_by": ["default"]},
+        },
+    )
+    http = _ProactiveHttp(master=False)
+    p = _boot(tm, boot_factory, store, http=http)
+
+    run(p._maybe_sync_proactive_pause())
+
+    assert http.master is True
     assert store.data["proactive_state"]["prev"] is None
     assert store.data["proactive_state"]["paused_by"] == []
 
@@ -322,7 +351,7 @@ def test_tick_self_heals_untrusted_session_after_power_on(tm, boot_factory):
     p.config = _WakingConfig(p.config, store)
     run(p.startup())
     assert p._state_trusted is False
-    # 不可信会话里 P4 的锚点落盘也必须沉默：盘上分片原样
+    # 不可信会话里不得回写：盘上分片（含 1.4.8 遗留的周期字段）原样
     assert store.data["cycle@灵"] == dict(_PERSISTED_CYCLE)
 
     store.enabled = True  # 会话中后期宿主回电，且用户没有碰任何面板/入口
@@ -334,26 +363,6 @@ def test_tick_self_heals_untrusted_session_after_power_on(tm, boot_factory):
     assert shard.cycle["anchor_date"] == "2026-08-01", "幻影必须换成盘上真实数据"
     assert shard.cycle["advance_days"] == 3
     assert p._enabled(shard) is True, "自愈后注入链路必须按真实开关继续驱动"
-
-
-# ---------------------------------------------------------------------------
-# P4 · 随机默认锚点：可信即落盘（不再依赖"捎带"）
-# ---------------------------------------------------------------------------
-
-
-def test_randomized_anchor_persisted_on_trusted_startup(tm, boot_factory):
-    """锚点两处皆缺 → 随机默认值当场写入 cycle@（可信会话）：强杀也不重新随机。"""
-    store = _ErrStore(
-        tm, initial={"lanlan_index": ["灵"], "cycle@灵": {"enabled": True, "params": {}}},
-    )
-    p = boot_factory(
-        tide_extra={"enabled": True, "anchor_date": ""}, store=store, current_lanlan="灵",
-    )
-    run(p.startup())
-
-    saved = store.data["cycle@灵"]["anchor_date"]
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(saved)), f"锚点必须可信即落盘，got: {saved!r}"
-    assert p._get_shard("灵").cycle["anchor_date"] == saved
 
 
 # ---------------------------------------------------------------------------

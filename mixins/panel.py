@@ -43,13 +43,10 @@ from ..core.appearance import (
 from ..core.birthday import (
     normalize_birthday,
 )
-from ..core.cycle import (
-    ADVANCE_DAYS_MAX,
-    TideConfigError,
-    build_status_payload,
-    compute_phase_state,
-    parse_anchor_date,
-)
+from ..core.bond import DAILY_LIMIT_MAX as BOND_DAILY_LIMIT_MAX
+from ..core.bond import DAILY_LIMIT_MIN as BOND_DAILY_LIMIT_MIN
+from ..core.bond import INTERVAL_MAX_MIN as BOND_INTERVAL_MAX_MIN
+from ..core.bond import INTERVAL_MIN_MIN as BOND_INTERVAL_MIN_MIN
 from ..core.fragments import diary_display_record
 from ..core.journal import page_header
 from ..core.media import GalleryMediaError
@@ -85,7 +82,6 @@ from ..core.state import (
     _STORE_GALLERY_INDEX,
     _STORE_PANEL_APPEARANCE,
     _STORE_PANEL_BG,
-    _TIMED_ACTIONS,
     _TONE_SLOT_PREFIXES,
     _caps_key,
     _cfg_int,
@@ -119,7 +115,7 @@ _MEDIA_CLEANUP_ENTRY_TIMEOUT_SECONDS = 300.0
 
 
 class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
-    """全部用户/面板入口：dashboard 数据源、设置、周期操作、日记浏览、危险区。"""
+    """全部用户/面板入口：dashboard 数据源、设置、总开关、日记浏览、危险区。"""
 
     # ==========================================
     # 用户/面板入口
@@ -129,26 +125,11 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
 
     _EDITABLE_SETTINGS = (
         "enabled",
-        "auto_derive",
-        "cycle_length",
-        "period_length",
-        "ovulation_day",
-        "ovulation_window",
         "inject_mode",
         "inject_interval_n",
-        "phase_openers",
         "timezone",
         "activity_context",
         "debug_mode",
-        "mood_enabled",
-        "default_action_minutes",
-        "open_action_timeout_minutes",
-        "emotion_sense_enabled",
-        "tone_min_interval_sec",
-        "tone_check_rate",
-        "tone_phase_sensitivity_enabled",
-        "tone_phase_sensitivity",
-        "tone_slot",
         "fragments_enabled",
         "fragments_slot",
         "fragments_mode",
@@ -163,43 +144,22 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         "birthday_enabled",
         "birthday_keep_diary",
         "birthday_date",
+        "bond_interval_minutes",
+        "bond_daily_limit",
     )
 
-    # per-character 字段：写当前角色 shard 的 enabled / params；其余为全局字段（写 settings 覆盖层）
-    _PER_CHAR_SETTINGS = (
-        "enabled",
-        "auto_derive",
-        "cycle_length",
-        "period_length",
-        "ovulation_day",
-        "ovulation_window",
-    )
+    # per-character 字段：写当前角色 shard 的 enabled；其余为全局字段（写 settings 覆盖层）
+    _PER_CHAR_SETTINGS = ("enabled",)
 
     def _settings_snapshot(self, shard: _LanlanShard | None = None) -> JsonObject:
         shard = shard or self._current_shard()
-        effective = self._effective_cycle_settings(shard)
         return {
             "enabled": self._enabled(shard),
-            "auto_derive": self._auto_derive(shard),
-            "cycle_length": int(effective["cycle_length"]),
-            "period_length": int(effective["period_length"]),
-            "ovulation_day": int(effective["ovulation_day"]),
-            "ovulation_window": int(effective["ovulation_window"]),
             "inject_mode": str(self._tide_cfg.get("inject_mode") or "every_user_message"),
             "inject_interval_n": _cfg_int(self._tide_cfg, "inject_interval_n", 3, lo=1, hi=50),
-            "phase_openers": bool(self._tide_cfg.get("phase_openers", True)),
             "timezone": str(self._tide_cfg.get("timezone") or "auto"),
             "activity_context": bool(self._tide_cfg.get("activity_context", True)),
             "debug_mode": bool(self._tide_cfg.get("debug_mode", False)),
-            "mood_enabled": bool(self._mood_cfg.get("enabled", True)),
-            "default_action_minutes": _cfg_int(self._mood_cfg, "default_action_minutes", 10, lo=1, hi=720),
-            "open_action_timeout_minutes": _cfg_int(self._mood_cfg, "open_action_timeout_minutes", 20, lo=0, hi=1440),
-            "emotion_sense_enabled": bool(self._emotion_sense_cfg.get("enabled", True)),
-            "tone_min_interval_sec": self._tone_int_cfg("min_interval_sec", 20),
-            "tone_check_rate": self._tone_float_cfg("check_rate", 1.0),
-            "tone_phase_sensitivity_enabled": bool(self._emotion_sense_cfg.get("phase_sensitivity_enabled", True)),
-            "tone_phase_sensitivity": self._tone_float_cfg("phase_sensitivity", 0.15),
-            "tone_slot": str(self._emotion_sense_cfg.get("slot") or ""),
             "fragments_enabled": bool(self._fragments_cfg.get("enabled", True)),
             "fragments_slot": str(self._fragments_cfg.get("slot") or _FRAGMENT_DEFAULT_SLOT),
             "fragments_mode": _channel_mode(self._fragments_cfg),
@@ -221,6 +181,9 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
             "birthday_enabled": (self._birthday_cfg or {}).get("enabled", True) is not False,
             "birthday_keep_diary": (self._birthday_cfg or {}).get("keep_diary", True) is not False,
             "birthday_date": str((self._birthday_cfg or {}).get("date") or ""),
+            # 「状态」（[bond]）：分析间隔（分钟，5~60）与每日完整分析上限（0~50）
+            "bond_interval_minutes": self._bond_interval_minutes(),
+            "bond_daily_limit": self._bond_daily_limit(),
         }
 
     @ui.action(
@@ -233,38 +196,20 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         name=tr("entries.update_settings.name", default="更新潮汐设置"),
         description=tr(
             "entries.update_settings.description",
-            default="更新周期参数（作用于当前角色）、注入策略、情绪系统与开场白开关（全局）。",
+            default="更新总开关（作用于当前角色）、注入策略、日记与提醒设置（全局）。",
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "enabled": {"type": "boolean"},
-                "auto_derive": {"type": "boolean"},
-                "cycle_length": {"type": "integer", "minimum": 10, "maximum": 90},
-                "period_length": {"type": "integer", "minimum": 1, "maximum": 14},
-                "ovulation_day": {"type": "integer", "minimum": 2},
-                "ovulation_window": {"type": "integer", "minimum": 1, "maximum": 5},
                 "inject_mode": {
                     "type": "string",
                     "enum": ["every_user_message", "interval_n", "on_trigger", "off"],
                 },
                 "inject_interval_n": {"type": "integer", "minimum": 1, "maximum": 50},
-                "phase_openers": {"type": "boolean"},
                 "timezone": {"type": "string"},
                 "activity_context": {"type": "boolean"},
                 "debug_mode": {"type": "boolean"},
-                "mood_enabled": {"type": "boolean"},
-                "default_action_minutes": {"type": "integer", "minimum": 1, "maximum": 720},
-                "open_action_timeout_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
-                "emotion_sense_enabled": {"type": "boolean"},
-                "tone_min_interval_sec": {"type": "integer", "minimum": 10, "maximum": 3600},
-                "tone_check_rate": {"type": "number", "enum": [0, 0.25, 0.5, 1.0]},
-                "tone_phase_sensitivity_enabled": {"type": "boolean"},
-                "tone_phase_sensitivity": {"type": "number", "enum": [0.1, 0.15, 0.25]},
-                "tone_slot": {
-                    "type": "string",
-                    "enum": ["", "conversation", "summary", "correction", "emotion", "vision", "agent", "gateway"],
-                },
                 "fragments_enabled": {"type": "boolean"},
                 "fragments_slot": {
                     "type": "string",
@@ -304,6 +249,16 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                     "type": "string",
                     "description": tr("fields.birthday_date", default="主人生日 YYYY-MM-DD，空串清除"),
                 },
+                "bond_interval_minutes": {
+                    "type": "integer",
+                    "minimum": BOND_INTERVAL_MIN_MIN,
+                    "maximum": BOND_INTERVAL_MAX_MIN,
+                },
+                "bond_daily_limit": {
+                    "type": "integer",
+                    "minimum": BOND_DAILY_LIMIT_MIN,
+                    "maximum": BOND_DAILY_LIMIT_MAX,
+                },
             },
         },
         metadata={"agent_hidden": True},
@@ -312,59 +267,27 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         updates = {k: v for k, v in kwargs.items() if k in self._EDITABLE_SETTINGS and not k.startswith("_")}
         if not updates:
             return Err(SdkError("no_valid_fields"))
-        # Validate before any per-character writes; do not truncate fractional input.
-        if "tone_min_interval_sec" in updates:
-            interval = updates["tone_min_interval_sec"]
-            if (
-                isinstance(interval, bool)
-                or not isinstance(interval, (int, float))
-                or not 10 <= interval <= 3600
-                or int(interval) != interval
-            ):
-                return Err(SdkError("settings_value_invalid"))
         lanlan, shard = await self._current_shard_async()
         # 本入口的两处落盘（cycle@<角色> 与全局 settings）：任一 Err 最后回 Err
         res_cycle: Result[None] = Ok(None)
         res_settings: Result[None] = Ok(None)
         try:
             tide_patch: JsonObject = {}
-            mood_patch: JsonObject = {}
-            es_patch: JsonObject = {}
             frag_patch: JsonObject = {}
             review_patch: JsonObject = {}
             # agent 档节流（[agent_tier]）：日预算是全局字段，跟通道一起进覆盖层
             agent_tier_patch: JsonObject = {}
             stats_patch: JsonObject = {}
             birthday_patch: JsonObject = {}
-            params_patch: JsonObject = {}
-            # shard 落盘合并标记：enabled 与 params 同时变更时只写一次 cycle@<lanlan>
-            cycle_dirty = False
+            bond_patch: JsonObject = {}
             if "enabled" in updates:
                 # per-character 开关写入 shard（运行态），不覆盖配置文件默认值；
                 # 关闭→开启的瞬间 prime 注入一次，避免"开了没反应"的困惑
                 was_enabled = self._enabled(shard)
                 shard.cycle["enabled"] = bool(updates["enabled"])
-                cycle_dirty = True
-            if "auto_derive" in updates:
-                params_patch["auto_derive"] = bool(updates["auto_derive"])
-            if "cycle_length" in updates:
-                params_patch["cycle_length"] = max(10, min(90, int(updates["cycle_length"])))
-            if "period_length" in updates:
-                params_patch["period_length"] = max(1, min(14, int(updates["period_length"])))
-            if "ovulation_day" in updates:
-                params_patch["ovulation_day"] = max(2, min(89, int(updates["ovulation_day"])))
-            if "ovulation_window" in updates:
-                params_patch["ovulation_window"] = max(1, min(5, int(updates["ovulation_window"])))
-            if params_patch:
-                params = dict(self._shard_params(shard))
-                params.update(params_patch)
-                shard.cycle["params"] = params
-                cycle_dirty = True
-            if cycle_dirty:
-                # enabled 与 params 的变更合并为一次落盘（原先两处各写一次），语义不变
                 res_cycle = await self._save_shard_cycle(lanlan, shard)
             if "enabled" in updates:
-                # prime 注入保持在落盘之后（先持久化再副作用，与阶段开场白同例）
+                # prime 注入保持在落盘之后（先持久化再副作用）
                 await self._prime_inject_on_enable(was_enabled, lanlan, shard)
             # ---- 以下为全局字段：写 settings 覆盖层 ----
             if "inject_mode" in updates:
@@ -376,8 +299,6 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                 tide_patch["inject_mode"] = mode
             if "inject_interval_n" in updates:
                 tide_patch["inject_interval_n"] = max(1, min(50, int(updates["inject_interval_n"])))
-            if "phase_openers" in updates:
-                tide_patch["phase_openers"] = bool(updates["phase_openers"])
             if "activity_context" in updates:
                 tide_patch["activity_context"] = bool(updates["activity_context"])
             if "debug_mode" in updates:
@@ -392,31 +313,6 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                         self.logger.warning("invalid timezone: {}", tz)
                         return Err(SdkError("invalid_timezone"))
                 tide_patch["timezone"] = tz
-            if "mood_enabled" in updates:
-                mood_patch["enabled"] = bool(updates["mood_enabled"])
-            if "default_action_minutes" in updates:
-                mood_patch["default_action_minutes"] = max(1, min(720, int(updates["default_action_minutes"])))
-            if "open_action_timeout_minutes" in updates:
-                mood_patch["open_action_timeout_minutes"] = max(
-                    0, min(1440, int(updates["open_action_timeout_minutes"]))
-                )
-            # ---- 语气感知（[emotion_sense]），全局 ----
-            if "emotion_sense_enabled" in updates:
-                es_patch["enabled"] = bool(updates["emotion_sense_enabled"])
-            if "tone_min_interval_sec" in updates:
-                es_patch["min_interval_sec"] = int(updates["tone_min_interval_sec"])
-            if "tone_check_rate" in updates:
-                es_patch["check_rate"] = min(1.0, max(0.0, float(updates["tone_check_rate"])))
-            if "tone_phase_sensitivity_enabled" in updates:
-                es_patch["phase_sensitivity_enabled"] = bool(updates["tone_phase_sensitivity_enabled"])
-            if "tone_phase_sensitivity" in updates:
-                es_patch["phase_sensitivity"] = min(0.5, max(0.0, float(updates["tone_phase_sensitivity"])))
-            if "tone_slot" in updates:
-                slot = str(updates["tone_slot"]).strip()
-                if slot and slot not in _TONE_SLOT_PREFIXES and slot != "gateway":
-                    self.logger.warning("invalid tone_slot: {}", slot)
-                    return Err(SdkError("invalid_tone_slot"))
-                es_patch["slot"] = slot
             # ---- 时光日记·自动碎片（[fragments]），全局 ----
             if "fragments_enabled" in updates:
                 frag_patch["enabled"] = bool(updates["fragments_enabled"])
@@ -498,31 +394,34 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                     self.logger.warning("birthday_date rejected: {}", exc)
                     return Err(SdkError("invalid_birthday_date"))
 
+            # ---- 「状态」（[bond]），全局：越界钳到边界（与读数口同一把尺子）----
+            for field, key, lo, hi in (
+                ("bond_interval_minutes", "interval_minutes", BOND_INTERVAL_MIN_MIN, BOND_INTERVAL_MAX_MIN),
+                ("bond_daily_limit", "daily_limit", BOND_DAILY_LIMIT_MIN, BOND_DAILY_LIMIT_MAX),
+            ):
+                if field in updates:
+                    try:
+                        value = int(updates[field])
+                    except (TypeError, ValueError):
+                        self.logger.warning("invalid {}: not a number", field)
+                        return Err(SdkError("settings_value_invalid"))
+                    bond_patch[key] = max(lo, min(hi, value))
+
             # Store 为权威存储（Steam 上配置文件写常超时，Store 稳定且重启不丢）；
             # 配置文件同步放后台，不阻塞保存响应
             if (
                 tide_patch
-                or mood_patch
-                or es_patch
                 or frag_patch
                 or review_patch
                 or agent_tier_patch
                 or stats_patch
                 or birthday_patch
+                or bond_patch
             ):
                 overrides = self._settings_override
                 if tide_patch:
                     overrides["tide"] = {**_cfg_section(overrides.get("tide")), **tide_patch}
                     self._tide_cfg.update(tide_patch)
-                if mood_patch:
-                    overrides["mood"] = {**_cfg_section(overrides.get("mood")), **mood_patch}
-                    self._mood_cfg.update(mood_patch)
-                if es_patch:
-                    overrides["emotion_sense"] = {
-                        **_cfg_section(overrides.get("emotion_sense")),
-                        **es_patch,
-                    }
-                    self._emotion_sense_cfg.update(es_patch)
                 if frag_patch:
                     overrides["fragments"] = {
                         **_cfg_section(overrides.get("fragments")),
@@ -553,9 +452,15 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                         **birthday_patch,
                     }
                     self._birthday_cfg.update(birthday_patch)
+                if bond_patch:
+                    overrides["bond"] = {
+                        **_cfg_section(overrides.get("bond")),
+                        **bond_patch,
+                    }
+                    self._bond_cfg = {**(getattr(self, "_bond_cfg", None) or {}), **bond_patch}
                 res_settings = await self._save_settings()
                 self._sync_debug_entries()
-        except (TideConfigError, ValueError, TypeError) as exc:
+        except (ValueError, TypeError) as exc:
             self.logger.warning("update_settings rejected: {}: {}", type(exc).__name__, exc)
             return Err(SdkError("settings_value_invalid"))
         except Exception as exc:  # noqa: BLE001 - 配置写失败统一报错给面板
@@ -567,17 +472,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         persist_err = self._persist_error(res_cycle, res_settings)
         if persist_err is not None:
             return persist_err
-        # 参数变更后校验一次整体合法性（如活跃窗口与潮汐期重叠，按当前角色 shard）
-        try:
-            phase = self._current_phase_state(shard)
-        except TideConfigError as exc:
-            return Ok(
-                {
-                    **self._settings_snapshot(shard),
-                    "warning": f"已保存，但当前参数组合不合法：{exc}",
-                }
-            )
-        return Ok({**self._settings_snapshot(shard), "phase": phase.phase})
+        return Ok(self._settings_snapshot(shard))
 
     @ui.action(
         label=tr("actions.refresh.label", default="刷新"),
@@ -586,8 +481,8 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
     )
     @plugin_entry(
         id="get_status",
-        name=tr("entries.get_status.name", default="查看潮汐状态"),
-        description=tr("entries.get_status.description", default="看看她今天处于周期的哪个阶段、第几天。"),
+        name=tr("entries.get_status.name", default="查看陪伴状态"),
+        description=tr("entries.get_status.description", default="查看当前角色的插件总开关是否开启。"),
         input_schema={"type": "object", "properties": {}},
     )
     @quick_action(icon="🌙", priority=10)
@@ -595,85 +490,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         # 入口触发驱动协调状态机（含 quick_action 面板按钮）
         await self._supervise_once()
         lanlan, shard = await self._current_shard_async()
-        try:
-            phase = self._current_phase_state(shard)
-        except TideConfigError as exc:
-            self.logger.warning("invalid tide config: {}", exc)
-            return Err(SdkError("invalid_tide_config"))
-        return Ok(
-            {
-                **build_status_payload(phase, enabled=self._enabled(shard)),
-                "lanlan": lanlan,
-                "anchor_date": str(shard.cycle.get("anchor_date") or self._tide_cfg.get("anchor_date") or ""),
-                "advance_days": int(shard.cycle.get("advance_days") or 0),
-            }
-        )
-
-    @ui.action(
-        label=tr("actions.set_anchor.label", default="设置周期起点"),
-        confirm=tr(
-            "actions.set_anchor.confirm", default="确定设置新的周期起点吗？快进天数会清零，并重新计算当前阶段。"
-        ),
-        refresh_context=True,
-    )
-    @plugin_entry(
-        id="set_anchor",
-        name=tr("entries.set_anchor.name", default="设置潮汐首日"),
-        description=tr(
-            "entries.set_anchor.description",
-            default="设置她本轮周期的第一天（YYYY-MM-DD，作用于当前角色）。重设会把快进天数清零。",
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": tr("fields.date", default="潮汐首日 YYYY-MM-DD")},
-            },
-            "required": ["date"],
-        },
-        metadata={"agent_hidden": True},
-    )
-    async def set_anchor(self, date: str = "", **_: Any):
-        lanlan, shard = await self._current_shard_async()
-        try:
-            anchor = parse_anchor_date(date)
-            self._cycle_params_for_validation(anchor, shard)
-        except (TideConfigError, ValueError) as exc:
-            self.logger.warning("set_anchor rejected: {}: {}", type(exc).__name__, exc)
-            return Err(SdkError("anchor_date_invalid"))
-        anchor_iso = anchor.isoformat()
-        # Store 权威存储（子进程无存活事件循环，后台同步任务必死，不再尝试）
-        shard.cycle["anchor_date"] = anchor_iso
-        # 重设首日 = 重新对表：advance_days 是相对旧锚点累积的身体时钟偏移，
-        # 不清零的话首日会落在「所设日期 - 快进天数」上（阶段计算用
-        # effective = today + advance_days 与 anchor 比对），用户看到的就是
-        # "刚设的首日先被快进了一天"。快进语义在新首日下重新从头积累。
-        shard.cycle["advance_days"] = 0
-        res_cycle = await self._save_shard_cycle(lanlan, shard)
-        persist_err = self._persist_error(res_cycle)
-        if persist_err is not None:
-            return persist_err
-        phase = self._current_phase_state(shard)
-        self.logger.info("anchor set to {} for {} (advance_days cleared)", anchor_iso, lanlan)
-        return Ok(
-            {
-                **build_status_payload(phase, enabled=self._enabled(shard)),
-                "lanlan": lanlan,
-                "anchor_date": anchor_iso,
-                "advance_days": 0,
-            }
-        )
-
-    def _cycle_params_for_validation(self, anchor: Any, shard: _LanlanShard | None = None) -> None:
-        from datetime import date as _date
-
-        if not isinstance(anchor, _date):
-            raise TideConfigError("anchor must be a date")
-        params = self._cycle_params(shard)
-        params["anchor"] = anchor
-        compute_phase_state(
-            today=self._today_str(),
-            **params,
-        )
+        return Ok({"enabled": self._enabled(shard), "lanlan": lanlan})
 
     @ui.action(
         label=tr("actions.set_onboarding.label", default="记录引导进度"),
@@ -713,53 +530,14 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         return Ok(dict(self._guide))
 
     @ui.action(
-        label=tr("actions.advance.label", default="快进一天"),
-        refresh_context=True,
-    )
-    @plugin_entry(
-        id="advance_days",
-        name=tr("entries.advance_days.name", default="快进天数"),
-        description=tr(
-            "entries.advance_days.description", default="把她的身体时钟往前拨 N 天（可为负数回退，作用于当前角色）。"
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "days": {"type": "integer", "description": tr("fields.days", default="天数，可为负")},
-            },
-        },
-        metadata={"agent_hidden": True},
-    )
-    async def advance_days_entry(self, days: int = 1, **_: Any):
-        # 宿主不按 input_schema 校验：非整数（含 "3"、True、1.5）直接拒，不让 int() 抛到宿主
-        if isinstance(days, bool) or not isinstance(days, int):
-            return Err(SdkError("settings_value_invalid"))
-        lanlan, shard = await self._current_shard_async()
-        current = int(shard.cycle.get("advance_days") or 0)
-        new_value = min(max(0, current + days), ADVANCE_DAYS_MAX)
-        shard.cycle["advance_days"] = new_value
-        res_cycle = await self._save_shard_cycle(lanlan, shard)
-        persist_err = self._persist_error(res_cycle)
-        if persist_err is not None:
-            return persist_err
-        phase = self._current_phase_state(shard)
-        return Ok(
-            {
-                **build_status_payload(phase, enabled=self._enabled(shard)),
-                "lanlan": lanlan,
-                "advance_days": new_value,
-            }
-        )
-
-    @ui.action(
-        label=tr("actions.toggle.label", default="开/关模拟"),
-        confirm=tr("actions.toggle.confirm", default="确定切换模拟总开关吗？"),
+        label=tr("actions.toggle.label", default="开/关插件"),
+        confirm=tr("actions.toggle.confirm", default="确定切换插件总开关吗？"),
         refresh_context=True,
     )
     @plugin_entry(
         id="toggle",
-        name=tr("entries.toggle.name", default="开关模拟"),
-        description=tr("entries.toggle.description", default="开启或关闭身体节律模拟与注入（作用于当前角色）。"),
+        name=tr("entries.toggle.name", default="开关插件"),
+        description=tr("entries.toggle.description", default="开启或关闭插件总开关（作用于当前角色）。"),
         input_schema={
             "type": "object",
             "properties": {
@@ -782,20 +560,14 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         persist_err = self._persist_error(res_cycle)
         if persist_err is not None:
             return persist_err
-        return Ok(
-            {
-                **build_status_payload(self._current_phase_state(shard), enabled=self._enabled(shard)),
-                "lanlan": lanlan,
-                "enabled": self._enabled(shard),
-            }
-        )
+        return Ok({"lanlan": lanlan, "enabled": self._enabled(shard)})
 
     @ui.action(
         label=tr("actions.reset.label", default="重置状态与记录"),
         tone="danger",
         confirm=tr(
             "actions.reset.confirm",
-            default="确定清空当前角色的状态与记录吗？快进天数、情绪状态、三本日记（时光日记、个人日记、我的日记）、全部归档、累计素材和相处统计都会清空，待写任务会取消，且无法恢复。模拟开关恢复默认设置；周期起点、参数、全局设置、壁纸和其他角色的数据保留。",
+            default="确定清空当前角色的状态与记录吗？三本日记（时光日记、个人日记、我的日记）、全部归档、累计素材、相处统计和已停用的情绪记录都会清空，待写任务会取消，且无法恢复。插件开关恢复默认设置；全局设置、壁纸和其他角色的数据保留。",
         ),
         refresh_context=True,
     )
@@ -804,7 +576,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         name=tr("entries.reset_all.name", default="重置全部数据"),
         description=tr(
             "entries.reset_all.description",
-            default="清空当前角色的快进天数、情绪状态、三本日记、归档、素材和相处统计，取消待写任务；保留周期设置、壁纸和其他角色。",
+            default="清空当前角色的三本日记、归档、素材、相处统计和已停用的情绪记录，取消待写任务；保留全局设置、壁纸和其他角色。",
         ),
         input_schema={"type": "object", "properties": {"expected_lanlan": {"type": "string"}}},
         metadata={"agent_hidden": True},
@@ -820,14 +592,14 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         shard.lanlan = lanlan
         shard.loaded = True
         shard.cycle = dict(previous.cycle)
-        shard.cycle["advance_days"] = 0
         shard.cycle.pop("enabled", None)
         shard.cycle.pop("last_journal_invite_ts", None)
+        # 「状态」随角色记录一起清空（下一拍重新建立对话基线，不补分析旧对话）
+        shard.cycle.pop("bond", None)
         shard.review_stats = review_new_stats()
         # An explicit empty stats record prevents history backfill after restart.
         shard.stats = {"backfilled": True}
         self._shards[lanlan] = shard
-        self._calendar_cache = ((), None)
         res_cycle = await self._save_shard_cycle(lanlan, shard)
         res_mood = await self._save_shard_mood(lanlan, shard)
         res_diary = await self._save_shard_diary(lanlan, shard)
@@ -869,7 +641,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
                         f"reset legacy {kind} debug backup for {lanlan}",
                     )
                 )
-        # 重置清空了情绪动作：同步解除暂停，水位写结果一并聚合（1.2.2 审查轮 P2）
+        # 主动搭话水位对账（情绪停用后只会走恢复分支），写结果一并聚合
         res_pause = await self._maybe_sync_proactive_pause()
         # 多键写入：任一 Err 即向用户报错（前面的写不回滚，保持简单；
         # 真失败极罕见，重试幂等）
@@ -877,13 +649,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         if persist_err is not None:
             return persist_err
         self.logger.info("character records reset: lanlan={} diaries=all archives=all stats=cleared", lanlan)
-        return Ok(
-            {
-                **build_status_payload(self._current_phase_state(shard), enabled=self._enabled(shard)),
-                "lanlan": lanlan,
-                "reset": True,
-            }
-        )
+        return Ok({"lanlan": lanlan, "enabled": self._enabled(shard), "reset": True})
 
     # ---- 面板外观（1.2.0）：图片图库 + 可调背景（全局一份，与角色无关） ----
     # 每张原图一条 key（gallery_img/<id>），索引与外观参数都是小记录；
@@ -1423,141 +1189,6 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         return Ok({"appearance": appearance})
 
     @ui.action(
-        label=tr("actions.liftMood.label", default="结束当前状态"),
-        confirm=tr(
-            "actions.liftMood.confirm",
-            default="结束当前角色的情绪工具状态？心情观察与变化记录会保留，这不代表角色已经释怀。",
-        ),
-        refresh_context=True,
-    )
-    @plugin_entry(
-        id="lift_mood",
-        name=tr("entries.lift_mood.name", default="解除情绪动作"),
-        description=tr("entries.lift_mood.description", default="立刻结束当前生效的冷战沉默/已读不回等情绪状态。"),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "expected_lanlan": {"type": "string"},
-                "expected_started_at": {"type": "number"},
-            },
-        },
-    )
-    @quick_action(icon="🫖", priority=5)
-    async def lift_mood(self, **kwargs: Any):
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if ("expected_lanlan" in kwargs and kwargs["expected_lanlan"] != lanlan) or (
-            "expected_started_at" in kwargs and kwargs["expected_started_at"] != shard.mood.started_at
-        ):
-            return Err(SdkError("mood_changed"))
-        expired = self._expire_timed_action_if_due(shard)
-        if expired:
-            await self._on_mood_expired(lanlan, shard, expired)
-            await self._maybe_sync_proactive_pause()
-        previous = shard.mood.action
-        if not previous:
-            return Ok({"cleared": False, "note": "no_active_mood"})
-        # 只清动作字段：连续心情（valence/arousal）保留，靠惰性衰减自然回落，
-        # 手动解除不该把余波瞬间清零（reset_all 全量重置才是 _MoodState()）
-        shard.mood.record_event("release", previous, "user")
-        shard.mood.clear_action()
-        shard.tone_window = []
-        shard.last_injected_whisper_key = ""
-        res_mood = await self._save_shard_mood(lanlan, shard)
-        # 解除情绪 → 解除暂停；水位写失败纳入聚合向用户可见（1.2.2 审查轮 P2）
-        res_pause = await self._maybe_sync_proactive_pause()
-        # 手动解除也要让模型知道状态已清（工具路径有 note，UI 路径没有）
-        self.push_message(
-            visibility=[],
-            ai_behavior="read",
-            parts=[
-                {
-                    "type": "text",
-                    "text": (
-                        "[心情记录] 用户结束了刚才的情绪工具状态（内部提示，不要复述）。"
-                        "这不是你自主决定和好的记录，也不代表你已经释怀。"
-                        "你的感受、语气与接下来怎样回应仍由你自己决定。"
-                    ),
-                }
-            ],
-            source=self.plugin_id,
-            target_lanlan=lanlan,
-            coalesce_key=f"{self.plugin_id}.mood_instruction",
-            metadata={"message_type": f"{self.plugin_id}.mood_instruction", "action": "lifted"},
-        )
-        persist_err = self._persist_error(res_mood, res_pause)
-        if persist_err is not None:
-            return persist_err
-        return Ok({"cleared": True, "previous_action": previous, "lanlan": lanlan})
-
-    @plugin_entry(
-        id="set_mood",
-        name=tr("entries.set_mood.name", default="触发情绪动作"),
-        description=tr(
-            "entries.set_mood.description",
-            default=(
-                "按明确要求让她进入某种情绪状态（冷战沉默/已读不回/敷衍应付/情绪风暴/想要被安抚/"
-                "心有涟漪/暖流涌动/满潮欢喜）。"
-                "仅在用户明确说“让她生气/冷战/爆发/求安慰/有点小情绪/撒娇/开心”等时使用；"
-                "日常相处中她的情绪应由自己在对话里自主决定，不要替她做主。"
-            ),
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "ebb_tide",
-                        "sea_fog",
-                        "shallow_reef",
-                        "storm_surge",
-                        "seek_harbor",
-                        "ripple",
-                        "warm_current",
-                        "spring_tide",
-                    ],
-                    "description": (
-                        "ebb_tide 冷战沉默 / sea_fog 已读不回 / shallow_reef 敷衍应付 / "
-                        "storm_surge 情绪风暴 / seek_harbor 想要被安抚 / ripple 心有涟漪 / "
-                        "warm_current 暖流涌动 / spring_tide 满潮欢喜"
-                    ),
-                },
-                "minutes": {"type": "integer", "description": "限时动作的持续分钟数（求安抚不限时），不填用默认值"},
-                "reason": {"type": "string", "description": "触发原因（只给她自己看）"},
-            },
-            "required": ["action"],
-        },
-    )
-    async def set_mood(self, action: str = "", minutes: int | None = None, reason: str = "", **kwargs: Any):
-        """用户/Agent 显式触发情绪动作（与 lift_mood 对称的手动入口）。
-
-        背景：用户在对话里说"对她用情绪风暴"时，宿主 Agent 会把它当任务
-        路由到插件入口；若只有 get_status 等查询入口，会被错误选中、
-        得到"任务完成汇报"式的突兀回复。提供本入口让路由有正确落点。
-        归因角色：_ctx.lanlan_name（若有）→ 当前角色。
-        """
-        lanlan = await self._attribution_lanlan(kwargs)
-        shard = await self._ensure_shard(lanlan)
-        if not self._mood_enabled(shard):
-            return Err(SdkError("mood_system_disabled"))
-        action = str(action or "").strip()
-        if action not in (*_TIMED_ACTIONS, "seek_harbor"):
-            self.logger.warning("unknown mood action: {}", repr(action))
-            return Err(SdkError("unknown_mood_action"))
-        res = await self._apply_mood_action(
-            action=action,
-            minutes=int(minutes) if minutes else None,
-            reason=str(reason or "")[:200] or "手动触发",
-            timed=action in _TIMED_ACTIONS,
-            lanlan=lanlan,
-            origin="user",  # 主人明确要求的演示，评价里与她的自主情绪区分开
-        )
-        if isinstance(res, Err):
-            return res
-        return Ok({**res.value, "note": "mood_applied"})
-
-    @ui.action(
         label=tr("actions.get_diary.label", default="查看时光日记"),
         tone="default",
     )
@@ -2069,7 +1700,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         tone="danger",
         confirm=tr(
             "actions.prune_lanlan.confirm",
-            default="确定清除这个角色的残留数据吗？周期、情绪、日记和旧版周记都会删除，且无法恢复。",
+            default="确定清除这个角色的残留数据吗？开关状态、日记、相处统计、旧版周记和已停用的情绪记录都会删除，且无法恢复。",
         ),
         refresh_context=True,
     )
@@ -2078,7 +1709,7 @@ class PanelEntriesMixin(DashboardMixin, MediaGalleryMixin):
         name=tr("entries.prune_lanlan.name", default="清除角色残留数据"),
         description=tr(
             "entries.prune_lanlan.description",
-            default="清除已从宿主删除/改名的角色在插件里残留的分片数据（周期/情绪/手记/周记）。仅允许清除孤儿角色。",
+            default="清除已从宿主删除/改名的角色在插件里残留的分片数据（开关/日记/统计/旧周记/已停用的情绪记录）。仅允许清除孤儿角色。",
         ),
         input_schema={
             "type": "object",

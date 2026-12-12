@@ -1,24 +1,22 @@
-// 总览页 · 陪伴仪表盘：她的现在（月相环 + 当前心情 + 情绪状态）
-// + 近况与相处（三本日记速览 + 相处信号）。顶栏瘦身后所有"看状态"的需求都在这页。
+// 总览页 · 陪伴仪表盘：插件状态 + 近况与相处（三本日记速览 + 相处信号）。
+// 1.5.0 起周期移除、情绪停用，月相环与心情卡随之下架。
 // hosted-tsx 约束：唯一 export 在任何 JSX 闭合标签之前；辅助组件放文件尾部靠函数声明提升
-import { Card, StatusBadge } from "@neko/plugin-ui"
-import type { Mood, Onboarding, ReviewBrief, Settings, Status, TFunc } from "./types"
-import { arousalColor, arousalScore, moodDotColor, moodWordOf, stripEmoji, valenceBarColor, valenceScore, phaseColorOf } from "./utils"
-import { AdaptiveTip } from "./tmswitch"
-import { RingStatus } from "./ring"
+import { Card } from "@neko/plugin-ui"
+import type { BondView, Onboarding, ReviewBrief, Status, TFunc } from "./types"
 import { GuideCard } from "./guidecard"
+import { bondTierName } from "./bond"
 
 export function OverviewPane(props: {
   t: TFunc
   status: Status
-  mood: Mood
-  settings: Settings
   lanlan?: string
   diaryTotal: number
   fragmentTotal: number
   journalIndex: Array<{ entry_count?: number }>
   reviewBrief?: ReviewBrief
   weekActivity?: number
+  // 「状态」（1.6.0）：她的现在卡上的小标签，点击跳到状态页
+  bond?: BondView
   // 新手引导/就绪清单（1.2.6）：清单数据随 dashboard 即时下发，零新增拉取
   onboarding?: Onboarding
   canEnable?: boolean
@@ -26,13 +24,12 @@ export function OverviewPane(props: {
   onGoto: (tab: string) => void
 }) {
   const {
-    t, status, mood, settings, lanlan,
+    t, status, lanlan,
     diaryTotal, fragmentTotal, journalIndex, reviewBrief, weekActivity,
-    onboarding, canEnable, onEnable, onGoto,
+    bond, onboarding, canEnable, onEnable, onGoto,
   } = props
 
   const enabled = status.enabled !== false
-  const phaseColor = phaseColorOf(status)
   const journalCount = journalIndex.length
   const selfCount = diaryTotal - fragmentTotal
 
@@ -50,28 +47,24 @@ export function OverviewPane(props: {
       {/* ---- 她的现在 ---- */}
       <Card title={t("panel.overview.now", { defaultValue: "当前状态" })}>
         <div className="tm-ov-hero">
-          <RingStatus t={t} status={status} settings={settings} />
           <div className="tm-ov-hero-text">
             {lanlan ? <div className="tm-ov-name">{lanlan}</div> : null}
-            <div className="tm-phase-label" style={{ color: phaseColor }}>
-              {enabled ? (status.phase_label || "-") : t("panel.off", { defaultValue: "已关闭" })}
+            <div className="tm-phase-label" style={{ color: enabled ? "var(--primary)" : "var(--muted)" }}>
+              {enabled ? t("panel.on", { defaultValue: "已开启" }) : t("panel.off", { defaultValue: "已关闭" })}
             </div>
             <div className="tm-status-sub">
               {enabled
-                ? `${t("panel.ring.cycleDayN", { n: String(status.cycle_day ?? "-"), defaultValue: "周期第 {n} 天" })} · ${t("panel.ring.untilTideN", { n: String(status.days_until_next_period ?? "-"), defaultValue: "距下次潮汐还有 {n} 天" })}`
-                : t("panel.offSub", { defaultValue: "模拟已关闭，已有记录会保留" })}
+                ? t("panel.onSub", { defaultValue: "活动感知、日记与提醒按各自设置运行" })
+                : t("panel.offSub", { defaultValue: "插件已关闭，已有记录会保留" })}
             </div>
-            {enabled && mood.system_enabled !== false && mood.active && mood.affect ? (
-              <MoodChip t={t} mood={mood} />
+            {bond && bond.enabled ? (
+              <button type="button" className="tm-bond-chip" data-side={bond.side || ""} onClick={() => onGoto("bond")}>
+                {t("panel.bond.chip", { defaultValue: "状态：{name}" }).replace("{name}", bondTierName(t, bond.tier, bond.side))}
+              </button>
             ) : null}
           </div>
         </div>
       </Card>
-
-      {/* 当前心情（从情绪页迁来：看状态不是改设置） */}
-      {enabled && mood.system_enabled !== false && mood.affect ? (
-        <MoodSummaryCard t={t} mood={mood} />
-      ) : null}
 
       {/* ---- 近况与相处 ---- */}
       <Card title={t("panel.overview.recent", { defaultValue: "近况与相处" })}>
@@ -118,64 +111,6 @@ export function OverviewPane(props: {
   )
 }
 
-// 情绪状态小条（总览 hero 右侧）：生效动作徽标 + 剩余时间
-function MoodChip(props: { t: TFunc; mood: Mood }) {
-  const { t, mood } = props
-  const label = stripEmoji(mood.action_label) || mood.action || ""
-  const positive = mood.action === "warm_current" || mood.action === "spring_tide"
-  const badge = (
-    <StatusBadge tone={positive ? "success" : "warning"} label={label} />
-  )
-  let remaining = ""
-  if (mood.expires_at) {
-    const minutes = Math.max(0, Math.round((mood.expires_at * 1000 - Date.now()) / 60000))
-    remaining = t("panel.overview.moodRemaining", { defaultValue: "工具记录约 {n} 分钟后到期" }).replace("{n}", String(minutes))
-  }
-  return (
-    <div className="tm-ov-mood-chip">
-      {mood.reason ? (
-        <AdaptiveTip content={mood.reason} place="bottom" inline>{badge}</AdaptiveTip>
-      ) : badge}
-      {remaining ? <span className="tm-status-sub">{remaining}</span> : null}
-    </div>
-  )
-}
-
-// 当前心情卡（愉悦/活跃双条 + 大字心情词）——从 moodgauge.tsx 的卡片简化而来，
-// 总览版保留读数语义；两根条都与 0~100 分制同向：从左端填到当前分值位置
-//（愉悦度静息态 50 分 = 半条，与活跃度观感一致），填充色按正负取暖琥珀/灰蓝
-function MoodSummaryCard(props: { t: TFunc; mood: Mood }) {
-  const { t, mood } = props
-  const v = Math.max(-1, Math.min(1, Number(mood.affect && mood.affect.valence) || 0))
-  const a = Math.max(0, Math.min(1, Number(mood.affect && mood.affect.arousal) || 0))
-  const word = t(moodWordOf(v, a), { defaultValue: "平静" })
-  const wordColor = moodDotColor(v)
-  const vScore = valenceScore(v)
-  return (
-    <Card title={t("panel.mood.gauge.title", { defaultValue: "当前心情" })}>
-      <div className="tm-ov-mood">
-        <span className="tm-ov-mood-word" style={{ color: wordColor }}>{word}</span>
-        <div className="tm-ov-mood-bars">
-          <MiniBar
-            label={t("panel.mood.gauge.valence", { defaultValue: "愉悦度" })}
-            valueText={String(vScore)}
-            left="0%"
-            width={`${vScore.toFixed(1)}%`}
-            background={valenceBarColor(v)}
-          />
-          <MiniBar
-            label={t("panel.mood.gauge.arousal", { defaultValue: "活跃度" })}
-            valueText={String(arousalScore(a))}
-            left="0%"
-            width={`${(a * 100).toFixed(1)}%`}
-            background={arousalColor(a)}
-          />
-        </div>
-      </div>
-    </Card>
-  )
-}
-
 // 相处信号卡：近 7 天活跃 + 我的日记素材进度——陪伴型功能的可视化阵地
 function CompanionSignalsCard(props: { t: TFunc; weekActivity: number; reviewBrief?: ReviewBrief }) {
   const { t, weekActivity, reviewBrief } = props
@@ -201,24 +136,6 @@ function CompanionSignalsCard(props: { t: TFunc; weekActivity: number; reviewBri
           <div className="tm-review-bar-fill" style={{ width: `${Math.round(ratio * 100)}%` }} />
         </div>
       </div>
-    </div>
-  )
-}
-
-// 心情卡的小进度条（label + 数值 + 一根条，填充从左端到当前分值）；填充给最小
-// 可见宽度，零值时也能看到一个色点，不至于整条灰掉。
-// 不画中心刻度线：愉悦度静息态恰好 50 分，填充右端与中心刻度重叠会显出一条
-// 深色竖线，看起来像渲染异常（刻度语义已由右侧读数承担）
-function MiniBar(props: { label: string; valueText: string; left: string; width: string; background: string }) {
-  const { label, valueText, left, width, background } = props
-  const minWidth = 3 // px：零值时也能看到一个色点，不至于整条灰掉
-  return (
-    <div className="tm-ov-minibar">
-      <span className="tm-ov-minibar-label">{label}</span>
-      <div className="tm-ov-minibar-track">
-        <div className="tm-ov-minibar-fill" style={{ left, width, minWidth: `${minWidth}px`, background }} />
-      </div>
-      <span className="tm-ov-minibar-value">{valueText}</span>
     </div>
   )
 }

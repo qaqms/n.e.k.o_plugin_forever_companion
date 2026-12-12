@@ -6,56 +6,14 @@ export type TFunc = (key: string, opts?: { defaultValue?: string; [param: string
 
 export type Status = {
   enabled?: boolean
-  phase?: string
-  phase_label?: string
-  tone?: string
-  cycle_day?: number
-  day_ratio?: number
-  days_until_next_period?: number
   error?: string
-}
-
-export type Mood = {
-  active?: boolean
-  system_enabled?: boolean
-  action?: string
-  action_label?: string
-  reason?: string
-  expires_at?: number | null
-  started_at?: number
-  origin?: string
-  history?: MoodEvent[]
-  affect?: { valence: number; arousal: number; arousal_baseline?: number }
-}
-
-export type MoodEvent = {
-  ts: number
-  kind: "choose" | "switch" | "release" | "expire"
-  origin: "self" | "user" | "timer"
-  action: string
-  previous_action?: string
-  reason?: string
 }
 
 export type Settings = {
   enabled?: boolean
-  auto_derive?: boolean
-  cycle_length?: number
-  period_length?: number
-  ovulation_day?: number
-  ovulation_window?: number
   inject_mode?: string
   inject_interval_n?: number
-  phase_openers?: boolean
   timezone?: string
-  mood_enabled?: boolean
-  default_action_minutes?: number
-  emotion_sense_enabled?: boolean
-  tone_min_interval_sec?: number
-  tone_check_rate?: number
-  tone_phase_sensitivity_enabled?: boolean
-  tone_phase_sensitivity?: number
-  tone_slot?: string
   fragments_enabled?: boolean
   fragments_slot?: string
   fragments_mode?: string
@@ -67,6 +25,8 @@ export type Settings = {
   review_days_threshold?: number
   agent_daily_budget?: number
   debug_mode?: boolean
+  bond_interval_minutes?: number
+  bond_daily_limit?: number
 }
 
 // agent 档当日消耗读数（dashboard agent_tier_usage，1.3.3 修订轮）：预算是全局配置、
@@ -129,31 +89,13 @@ export type JournalEntry = { ts?: string; text?: string; affect?: number }
 
 export type JournalPage = JournalPageHeader & { entries?: JournalEntry[] }
 
-export type CalCell = {
-  day?: number
-  in_month?: boolean
-  phase?: string
-  phase_label?: string
-  is_tide?: boolean
-  cycle_day?: number
-  is_today?: boolean
-  is_future?: boolean
-}
-
-export type CalMonth = { year?: number; month?: number; label?: string; cells?: CalCell[] }
-
-export type Calendar = { months?: CalMonth[]; error?: string }
-
 export type LanlanItem = {
   name?: string
   enabled?: boolean
-  phase?: string
-  mood_active?: boolean
-  mood_action?: string
   orphan?: boolean
 }
 
-// 语气分析模型槽位下拉项：value 为槽位 id（"" = 宿主默认情感模型槽），model 为该槽当前模型名（空串 = 未知）
+// 模型槽位下拉项：value 为槽位 id，model 为该槽当前模型名（空串 = 未知）
 export type ToneSlotOption = { value?: string; model?: string }
 
 // 面板外观（1.2.0）：图库索引条目——不含原图本体（走 get_gallery_image 按需拉取）；
@@ -264,7 +206,7 @@ export type JournalWrite = {
 // transport = 这次实际走的那条路（host=复用宿主 LLM 管线，direct=插件直连该槽端点）。
 // 缺 transport（后端未下发）不参与回落判定：见 settings.tsx 的 channelLight
 export type ChannelStatusItem = { enabled?: boolean; dormant_reason?: string; transport?: string }
-export type ChannelStatus = { tone?: ChannelStatusItem; fragments?: ChannelStatusItem; review?: ChannelStatusItem }
+export type ChannelStatus = { fragments?: ChannelStatusItem; review?: ChannelStatusItem }
 
 // ---- 相处统计（1.1.0）----
 // 数字摘要（dashboard stats_summary.summary，纯本地即时计算）
@@ -336,11 +278,7 @@ export type State = {
   backup_recovery_required?: boolean
   backup_busy?: boolean
   status?: Status
-  anchor_date?: string
-  advance_days?: number
-  mood?: Mood
   settings?: Settings
-  calendar?: Calendar
   diary_recent?: DiaryItem[]
   diary_total?: number
   diary_archive_total?: number
@@ -367,6 +305,34 @@ export type State = {
   capabilities?: CapabilitiesPayload
   // 生日轻语（1.3.1）：dashboard 的生日设置卡视图（纯本地，零 IO）
   birthday?: BirthdayView
+  // 「状态」页数据源（1.6.0）
+  bond?: BondView
+}
+
+// ---- 「状态」（1.6.0，内部 id bond）----
+// side："" 正常 / pure 纯真 / love 恋慕；route：natural / pure / love
+// status："" 正常 / disabled / budget / limit / dormant / rejected
+export type BondLadderItem = { id: string; tier: number; side: string; label: string; first?: string }
+export type BondEvent = { kind?: string; ts?: string; tier?: number; side?: string; item?: string; route?: string; new_badge?: string }
+export type BondReason = { ts?: string; closeness?: number; romance?: string; text?: string; low_confidence?: boolean }
+export type BondView = {
+  enabled?: boolean
+  source?: string
+  tier?: number
+  side?: string
+  locked?: boolean
+  route?: string
+  progress?: number
+  heart_hint?: string
+  relation?: string
+  ladder?: BondLadderItem[]
+  events?: BondEvent[]
+  reasons?: BondReason[]
+  analyses?: number
+  limit?: number
+  interval?: number
+  next_ts?: number
+  status?: string
 }
 
 // ---- 生日轻语（1.3.1）----
@@ -410,23 +376,9 @@ export type Onboarding = {
 }
 
 export type FormValues = {
-  auto_derive: boolean
-  cycle_length: number
-  period_length: number
-  ovulation_day: number
-  ovulation_window: number
   inject_mode: string
   inject_interval_n: number
-  phase_openers: boolean
   timezone: string
-  mood_enabled: boolean
-  default_action_minutes: number
-  emotion_sense_enabled: boolean
-  tone_min_interval_sec: number
-  tone_check_rate: number
-  tone_phase_sensitivity_enabled: boolean
-  tone_phase_sensitivity: number
-  tone_slot: string
   fragments_enabled: boolean
   fragments_slot: string
   fragments_mode: string
@@ -439,6 +391,8 @@ export type FormValues = {
   agent_daily_budget: number
   anniversary_inject: boolean
   debug_mode: boolean
+  bond_interval_minutes: number
+  bond_daily_limit: number
 }
 
 export type TmSelectProps = {

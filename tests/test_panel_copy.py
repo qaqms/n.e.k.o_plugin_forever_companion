@@ -131,10 +131,10 @@ def test_copy_update_does_not_reopen_completed_onboarding() -> None:
         ("actions.clear_stats.confirm", ("当前角色", "相处统计", "起点", "热力图", "月报")),
         ("actions.delete_diary_item.confirm", ("这条", "对话片段")),
         ("actions.gallery_remove.confirm", ("图库", "这项壁纸", "如果正在使用", "取消壁纸")),
-        ("actions.prune_lanlan.confirm", ("角色", "残留数据", "周期", "情绪", "日记", "旧版周记")),
+        ("actions.prune_lanlan.confirm", ("角色", "残留数据", "开关", "日记", "相处统计", "旧版周记", "情绪记录")),
         (
             "actions.reset.confirm",
-            ("当前角色", "快进天数", "情绪状态", "时光日记", "个人日记", "我的日记", "归档", "素材", "相处统计", "待写"),
+            ("当前角色", "情绪记录", "时光日记", "个人日记", "我的日记", "归档", "素材", "相处统计", "待写"),
         ),
     ),
 )
@@ -146,10 +146,10 @@ def test_destructive_confirmations_keep_warning_and_scope(key: str, scope: tuple
 
 def test_reset_confirmation_distinguishes_preserved_records() -> None:
     text = _locale("zh-CN")["actions.reset.confirm"]
-    assert "模拟开关" in text and "默认设置" in text
+    assert "插件开关" in text and "默认设置" in text
     statements = re.split(r"[。；]", text)
     assert any(
-        all(part in statement for part in ("周期起点", "参数", "全局设置", "壁纸", "其他角色"))
+        all(part in statement for part in ("全局设置", "壁纸", "其他角色"))
         and "保留" in statement
         for statement in statements
     ), "Reset must distinguish preserved settings, wallpapers and other characters"
@@ -187,7 +187,7 @@ def test_personal_journal_copy_distinguishes_manual_generation_from_auto_invitat
     assert "直接生成" in messages["panel.journal.emptyDesc"]
 
 
-@pytest.mark.parametrize("capability", ("tone_sense", "fragments", "review"))
+@pytest.mark.parametrize("capability", ("fragments", "review"))
 def test_model_backed_features_disclose_external_services(capability: str) -> None:
     messages = _locale("zh-CN")
     limits = " ".join(

@@ -106,11 +106,11 @@ def test_watermark_dedupes_same_day_only() -> None:
 def test_diary_record_shape_matches_drift_bottle() -> None:
     from forever_companion.core.birthday import make_birthday_diary_record
 
-    rec = make_birthday_diary_record("2026-08-17T00:30:00+00:00", "活跃期")
+    rec = make_birthday_diary_record("2026-08-17T00:30:00+00:00")
     assert rec["source"] == "self"  # 时间线"她写"档（缺省即 self，零迁移）
     assert rec["kind"] == "birthday"
     assert rec["ts"] == "2026-08-17T00:30:00+00:00"
-    assert rec["phase"] == "活跃期"
+    assert "phase" not in rec  # 1.5.0 起周期移除，不再带阶段
     assert rec["mood"] == "开心"
     assert 20 <= len(rec["entry"]) <= 500
 

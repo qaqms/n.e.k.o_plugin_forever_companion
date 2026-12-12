@@ -184,13 +184,14 @@ def test_config_example_covers_every_config_key():
 # ---------------------------------------------------------------------------
 
 _UI_FORM_DEFAULTS = {
-    "tone_min_interval_sec": ("emotion_sense", "min_interval_sec", int),
     "fragments_slot": ("fragments", "slot", str),
     "fragments_mode": ("fragments", "mode", str),
     "review_slot": ("review", "slot", str),
     "review_mode": ("review", "mode", str),
     "agent_daily_budget": ("agent_tier", "daily_budget", int),
     "fragments_daily_limit": ("fragments", "daily_limit", int),
+    "bond_interval_minutes": ("bond", "interval_minutes", int),
+    "bond_daily_limit": ("bond", "daily_limit", int),
 }
 
 

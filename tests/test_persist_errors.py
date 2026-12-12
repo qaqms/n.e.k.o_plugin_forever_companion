@@ -200,40 +200,6 @@ def test_write_review_now_queue_reports_persist_failed(tm, boot_factory, monkeyp
 # ---------------------------------------------------------------------------
 
 
-def test_mood_action_persists_stats_and_review_at_once(plugin_factory, tm):
-    """storm_surge 工具跑完后，盘上（不是内存）的 stats@/review@ 必须已带事件。
-
-    过去 _apply_mood_action 只 _save_shard_mood，"随 mood 落盘"是失真注释——
-    stats@/review@ 要等下一条用户消息（whisper）才冲刷，中途关软件即丢。
-    回退批次2 时 stats@/review@ 根本不会出现在 store.data。
-    """
-    p = plugin_factory()
-    res = run(p.tool_emotional_outburst(reason="积压太久了", minutes=5, _ctx={"lanlan_name": "default"}))
-    assert isinstance(res, tm.Ok)
-
-    disk_stats = p.store.data["stats@default"]
-    # storm_surge 属重度负面：stats 按天聚合成 cold 计数（动作名本身不入库）；
-    # 修复前这条新用户路径不会写 stats@，days 里根本没有今天的桶
-    assert any(
-        int(day.get("cold") or 0) >= 1 for day in disk_stats.get("days", {}).values()
-    ), "情绪事件没随动作即时落 stats@"
-    disk_review = p.store.data["review@default"]
-    actions = disk_review.get("stats", {}).get("actions", [])
-    assert any(item.get("action") == "storm_surge" for item in actions), "动作事件没随动作即时落 review@"
-
-
-def test_mood_action_persist_failure_propagates_err(tm, boot_factory):
-    """动作工具传播链：mood@ 写失败 → 工具回 Err（内存生效照常）。"""
-    store = _ErrStore(
-        tm, initial={"cycle@灵": dict(_ENABLED_CYCLE)}, fail_set={"mood@灵"},
-    )
-    p = _boot(tm, boot_factory, store, current_lanlan="灵")
-    res = run(p.tool_cold_violence(minutes=10, reason="生气了", _ctx={"lanlan_name": "灵"}))
-    assert isinstance(res, tm.Err)
-    assert str(res.error) == "persist_failed"
-    assert p._get_shard("灵").mood.action == "ebb_tide", "内存当场生效契约不变"
-
-
 # ---------------------------------------------------------------------------
 # 4. tone 喂入路径：语气分析收尾即落 stats@/review@（_save_tone_sense_state）
 # ---------------------------------------------------------------------------
@@ -265,28 +231,6 @@ class _ToneHttp:
         if path == "/api/emotion/analysis":
             return {"emotion": "happy", "confidence": 0.9}
         return None
-
-
-def test_tone_analysis_flushes_stats_and_review_without_next_message(tm, boot_factory):
-    """_maybe_tone_sense（_feed_stats_tone/_feed_review_tone 的真实驱动路径）跑完
-    一轮分析后，盘上 stats@/review@ 必须已含本轮语气增量。
-
-    过去这批增量要等"下一条用户消息"（whisper）冲刷——tick 之后、消息之前的
-    窗口里内存与盘不一致。回退修复时 review@ 根本不在 store.data 里。
-    """
-    http = _ToneHttp()
-    http.set_turns([("你好", "你好呀～")])
-    store = _ErrStore(tm, initial={"cycle@灵": dict(_ENABLED_CYCLE)})
-    p = _boot(tm, boot_factory, store, current_lanlan="灵", http=http)
-    shard = run(p._ensure_shard("灵"))
-
-    assert run(p._maybe_tone_sense("灵", shard)) is False  # 首趟只建基线，不分析
-    http.add_turn("今天开不开心", "开心！ super好！")
-    run(p._maybe_tone_sense("灵", shard))  # 新轮：分析 + 喂入 + 收尾落盘
-
-    assert "happy" in str(store.data["stats@灵"]), "语气增量没随分析收尾落 stats@"
-    saved_review = store.data["review@灵"]
-    assert saved_review["stats"]["tone"].get("happy") == 1, "素材语气分布没即时落 review@"
 
 
 # ---------------------------------------------------------------------------

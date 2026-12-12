@@ -16,13 +16,7 @@ from plugin.sdk.plugin import Err, Ok, SdkError, plugin_entry, tr, ui
 
 from ..core import backup, backup_files
 from ..core.appearance import legacy_to_gallery
-from ..core.cycle import (
-    ADVANCE_DAYS_MAX,
-    derive_cycle_params,
-    parse_anchor_date,
-    resolve_today,
-    validate_cycle_params,
-)
+from ..core.clock import resolve_today
 from ..services.data_guard import DataGate
 
 _TTL = 30 * 60
@@ -91,8 +85,8 @@ class BackupMixin:
             defaults["fragments"].setdefault("daily_limit", 60)
             # Older panels persisted this option; keep their backups readable.
             defaults["capabilities"].setdefault("motion", "auto")
-            for phase in defaults["tide"]["phases"].values():
-                phase.setdefault("mood_note", "")
+            for key, value in backup.LEGACY_TIDE_DEFAULTS.items():
+                defaults["tide"].setdefault(key, deepcopy(value))
             return defaults
         return await self._backup_io(load)
 
@@ -147,16 +141,7 @@ class BackupMixin:
         validate(settings, {section: defaults[section] for section in backup.CONFIG_SECTIONS})
         tide = {**defaults["tide"], **settings.get("tide", {})}
         try:
-            for name in ["", *backup.roles(records)]:
-                cycle = records.get(f"cycle@{name}") or {}
-                params = {**tide, **(cycle.get("params") or {})}
-                anchor = parse_anchor_date(cycle.get("anchor_date") or tide.get("anchor_date") or "2026-01-01")
-                numeric = {key: int(params[key]) for key in ("cycle_length", "period_length", "ovulation_day", "ovulation_window")}
-                if params.get("auto_derive", True):
-                    numeric = derive_cycle_params(numeric["cycle_length"])
-                validate_cycle_params(anchor=anchor, **numeric)
-                if not 0 <= int(cycle.get("advance_days") or 0) <= ADVANCE_DAYS_MAX:
-                    raise ValueError
+            # 周期参数校验随周期移除下架：旧备份里的 cycle@ 锚点/参数照原样恢复，不再解读
             resolve_today(tide.get("timezone", "auto"))
         except (ValueError, TypeError, OverflowError):
             raise backup.BackupError("backup_invalid") from None
@@ -204,7 +189,6 @@ class BackupMixin:
         self._lanlan_index = []
         self._settings_override = {}
         self._caps_off = {}
-        self._calendar_cache = ((), None)
         self._current_lanlan_cache = ("", -1000.0)
         self._known_catgirls_cache = (None, -1000.0)
         self._host_slot_cache = {}

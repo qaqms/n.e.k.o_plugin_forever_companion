@@ -69,11 +69,10 @@ def make_guide_record(action: str, now_iso: str) -> JsonObject:
 # tab 为面板直达页签（"" = 无跳转动作项）。落点在 core，文案键在 i18n，
 # 面板按 id 组装本地化文案——逻辑层不碰 tr()。
 _READINESS_DEFS = (
-    ("rhythm", "must", "cycle"),      # ①开启她的节律（总开关）
-    ("anchor", "must", "cycle"),      # ②周期起点已确认
-    ("mood", "suggest", "mood"),      # ③情绪系统已开启
-    ("channels", "suggest", "mood"),  # ④至少一个模型通道在线
-    ("together", "suggest", ""),      # ⑤你们已开始相处（仅展示）
+    # 1.5.0：周期起点（anchor）随周期移除、情绪系统（mood）随情绪停用一并下架
+    ("rhythm", "must", "settings"),       # ①开启插件总开关
+    ("channels", "suggest", "settings"),  # ②至少一个模型通道在线
+    ("together", "suggest", ""),          # ③你们已开始相处（仅展示）
 )
 
 
@@ -82,9 +81,7 @@ def build_readiness(signals: JsonObject) -> JsonObject:
 
     signals 键（缺失按 False 容忍）：
       rhythm    —— 该角色总开关已开
-      anchor    —— 周期锚点已确认（非空）
-      mood      —— 情绪系统开启
-      channels  —— 语气/碎片/成文至少一路可用
+      channels  —— 碎片/成文至少一路可用
       together  —— 已有首次互动（stats.first_seen）
 
     返回 {items: [{id, ok, level, tab}], must_ok, all_ok, pending}。

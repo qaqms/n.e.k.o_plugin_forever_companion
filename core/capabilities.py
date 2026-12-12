@@ -20,11 +20,10 @@
   ``caps@<角色>`` 与全局 ``caps@*``，命中即 off——**只有 off 能进这张表**；
   重新打开 = 从否决集移除、回落配置默认，绝不存在"配置关着但功能页硬开"
   的两张皮。
-- 配置默认：绑定的既有配置键（``[mood].enabled`` 等）照常生效，旧设置
+- 配置默认：绑定的既有配置键（``[journal].enabled`` 等）照常生效，旧设置
   路径（toml / 面板各页开关经 settings 覆盖层）零改动。
-- 依赖链：上游能力不生效则下游连带不生效（例：情绪引擎关 → 语气感知 /
-  碎片 / 个人日记 / 我的日记全部熄灭），``blocked_by`` 记录上游 id 供面板
-  显示"被谁挡住"。
+- 依赖链：上游能力不生效则下游连带不生效，``blocked_by`` 记录上游 id 供面板
+  显示"被谁挡住"（1.5.0 起现有能力之间没有依赖，机制保留）。
 - 总开关（``[tide].enabled`` / per-shard）是根：关闭时所有能力一律不生效
   （fail-closed 的既有契约原样保留）。
 
@@ -50,7 +49,7 @@ class CapabilitySpec:
     """一项能力的静态声明。
 
     id: 能力标识（进 Store 否决集与面板协议，勿改名）
-    group: 面板分组展示用（rhythm=状态与提醒 / mood=情绪感知 / diary=日记与记录）
+    group: 面板分组展示用（rhythm=状态与提醒 / diary=日记与记录）
     label: 展示名兜底（面板 i18n 缺 key 时用；正常走 panel.features.<id>.label）
     depends: 上游能力 id（解析按声明序进行，声明表顺序即拓扑序）
     config: 配置绑定 (cfg 段名, 键, 默认)；None = 无既有配置键，默认常开
@@ -74,29 +73,15 @@ class CapabilitySpec:
 CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
     spec.id: spec
     for spec in (
-        # ---- 状态与提醒（rhythm）----
-        CapabilitySpec(
-            id="whisper",
-            group="rhythm",
-            label="状态提示",
-            llm="injection",
-            # 无独立配置键：历史上身体轻语只被总开关与 inject_mode 频控管着，
-            # 能力层补上独立否决闸（关掉后 read 注入停，统计/情绪链路照常）
-        ),
-        CapabilitySpec(
-            id="phase_openers",
-            group="rhythm",
-            label="阶段问候",
-            config=("tide", "phase_openers", True),
-            llm="injection",
-        ),
+        # 1.5.0：周期移除（原 whisper 身体轻语 / phase_openers 阶段问候两项随之下架），
+        # 情绪系统停用（原 mood_engine / tone_sense 两项移到 mood/ 独立包，不在此登记）。
+        # 用户否决集里残留的旧 id 不再匹配任何能力，自然失效，无需迁移。
         CapabilitySpec(
             id="activity_sense",
             group="rhythm",
             label="活动感知",
-            depends=("whisper",),  # 活动行搭载在身体轻语的注入里
             config=("tide", "activity_context", True),
-            llm="none",  # 读宿主 OS 活动快照，不动用模型
+            llm="injection",  # 读宿主 OS 活动快照，按注入策略递一句活动上下文
         ),
         CapabilitySpec(
             id="anniversary",
@@ -112,51 +97,32 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
             config=("birthday", "enabled", True),
             llm="injection",
         ),
-        # ---- 情绪与感知（mood）----
         CapabilitySpec(
-            id="mood_engine",
-            group="mood",
-            label="情绪系统",
-            config=("mood", "enabled", True),
+            id="bond",
+            group="rhythm",
+            label="状态",
+            config=("bond", "enabled", True),
+            llm="direct",  # 两段 agent 槽位分析；换档时经推送告诉她（visibility 为空）
+        ),
+        CapabilitySpec(
+            id="notes",
+            group="diary",
+            label="她的手记",
             llm="tool",
-            tools=(
-                "mood_ebb_tide",
-                "mood_sea_fog",
-                "mood_shallow_reef",
-                "mood_storm_surge",
-                "mood_seek_harbor",
-                "mood_ripple",
-                "mood_warm_current",
-                "mood_spring_tide",
-                "mood_rising_tide",
-                "mood_drift_bottle",
-            ),
+            tools=("mood_drift_bottle",),
         ),
-        CapabilitySpec(
-            id="tone_sense",
-            group="mood",
-            label="语气感知",
-            depends=("mood_engine",),
-            config=("emotion_sense", "enabled", True),
-            llm="host_http",  # 默认走宿主情感端点，选槽位时直连
-        ),
-        # ---- 三本日记（diary）----
         CapabilitySpec(
             id="fragments",
             group="diary",
             label="对话片段",
-            depends=("mood_engine",),
             config=("fragments", "enabled", True),
             llm="direct",
-            # 检索与自检工具在温和模式下始终在位（日记关只停"捕获"），
-            # 高级隐藏模式随本能力摘挂
             tools=("mood_recall_fragments", "mood_check_memory"),
         ),
         CapabilitySpec(
             id="journal",
             group="diary",
             label="个人日记",
-            depends=("mood_engine",),
             config=("journal", "enabled", True),
             llm="injection",
             tools=("mood_journal_write",),
@@ -165,14 +131,12 @@ CAPABILITY_SPECS: dict[str, CapabilitySpec] = {
             id="review",
             group="diary",
             label="我的日记",
-            depends=("mood_engine",),
             config=("review", "enabled", True),
             llm="direct",
         ),
     )
 }
 
-# 工具名 → 所属能力 id 的反查表（_reemit 巡检与显隐同步用）
 TOOL_CAPABILITY: dict[str, str] = {
     tool: spec.id for spec in CAPABILITY_SPECS.values() for tool in spec.tools
 }
@@ -226,7 +190,7 @@ def evaluate_capabilities(
             dep for dep in spec.depends if not states[dep].enabled
         )
         if upstream_off:
-            # 上游挡住优先于自身配置展示：面板会说"先打开情绪引擎"
+            # 上游挡住优先于自身配置展示（1.5.0 起声明表无依赖，此分支备用）
             states[cap_id] = CapState(cap_id, False, SOURCE_UPSTREAM_OFF, upstream_off)
             continue
         if not root_enabled:

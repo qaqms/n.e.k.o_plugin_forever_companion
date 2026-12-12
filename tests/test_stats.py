@@ -335,21 +335,6 @@ def test_handle_new_user_message_feeds_stats(plugin_factory) -> None:
     assert sum(b.get("turns", 0) for b in shard.stats["days"].values()) == 1
 
 
-def test_mood_action_feeds_stats_and_made_up(plugin_factory) -> None:
-    p = plugin_factory()
-    shard = p._get_shard("default")
-    # 自主冷战 → cold +1；命令演示 → 不计
-    run(p._apply_mood_action(action="ebb_tide", minutes=10, reason="气", timed=True, lanlan="default"))
-    run(p._apply_mood_action(action="ebb_tide", minutes=10, reason="演示", timed=True, lanlan="default", origin="user"))
-    day = list(shard.stats["days"].values())[0]
-    assert day["cold"] == 1
-    # 她主动转晴（rising_tide 工具路径）→ made_up +1
-    shard.mood.action = "ebb_tide"
-    run(p.tool_feeling_better(reason="哄好了", _ctx={"lanlan_name": "default"}))
-    day = list(shard.stats["days"].values())[0]
-    assert day["made_up"] == 1
-
-
 def test_first_diary_milestone_via_tool(plugin_factory) -> None:
     p = plugin_factory()
     shard = p._get_shard("default")

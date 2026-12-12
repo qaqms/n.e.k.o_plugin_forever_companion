@@ -77,10 +77,10 @@ def test_settings_page_has_one_save_bar_wired_to_unified_handler() -> None:
 
 
 def test_other_settings_pages_still_save_settings_only() -> None:
-    """周期/情绪/日记三页维持只存设置（口径：只有设置页那枚管外观）。"""
+    """日记页维持只存设置（口径：只有设置页那枚管外观）。1.5.0 周期/情绪两页随功能移除。"""
     panel = _read(UI_DIR / "panel.tsx")
-    assert panel.count("onSave={saveSettings} />") == 3, f"应恰有三页各一条保存条，实得 {panel.count('onSave={saveSettings} />')}"
-    assert panel.count("<SaveBar") == 4, "全盘面共四枚保存条（三页 + 设置页 footer）"
+    assert panel.count("onSave={saveSettings} />") == 1, f"应恰有日记页一条保存条，实得 {panel.count('onSave={saveSettings} />')}"
+    assert panel.count("<SaveBar") == 2, "全盘面共两枚保存条（日记页 + 设置页 footer）"
 
 
 def test_retired_button_copy_stays_dead() -> None:

@@ -1,6 +1,6 @@
 import type { TFunc } from "./types"
 
-export type DemoScene = "chat" | "calendar" | "activity" | "mood" | "tone" | "fragments" | "journal" | "review"
+export type DemoScene = "chat" | "calendar" | "activity" | "fragments" | "journal" | "review"
 export type DemoStory = {
   scene: DemoScene
   before: string
@@ -15,26 +15,6 @@ type DemoStoryMap = Record<string, DemoStory>
 type DemoUiMap = Record<string, string>
 
 export const DEMO_STORIES: DemoStoryMap = {
-  "whisper": {
-    "scene": "chat",
-    "before": "聊天照常，不添加阶段参考",
-    "after": "状态有变化时，悄悄加入参考",
-    "input": "今天状态怎么样？",
-    "process": "检查频率与当前阶段",
-    "output": "后台状态提示",
-    "example": "今天想安静一点。",
-    "detail": "提示仅供角色参考，不单独弹出消息。"
-  },
-  "phase_openers": {
-    "scene": "calendar",
-    "before": "阶段照常变化，不发送问候提示",
-    "after": "进入新阶段，递出一次问候提示",
-    "input": "进入新的阶段",
-    "process": "检查是否已问候",
-    "output": "一次问候提示",
-    "example": "今天感觉轻松些了。",
-    "detail": "具体表达由角色决定，同一阶段不重复。"
-  },
   "activity_sense": {
     "scene": "activity",
     "before": "聊天照常，不添加活动参考",
@@ -65,25 +45,25 @@ export const DEMO_STORIES: DemoStoryMap = {
     "example": "生日快乐，愿今天顺心。",
     "detail": "不计算年龄；可选记录由插件固定文案生成。"
   },
-  "mood_engine": {
-    "scene": "mood",
-    "before": "聊天照常，不更新插件情绪状态",
-    "after": "角色调用工具，状态与时限同步",
-    "input": "角色选择表达开心",
-    "process": "调用情绪工具，记录时限",
-    "output": "更新情绪状态",
-    "example": "暖流涌动 · 30 分钟",
-    "detail": "到期只结束工具记录，不代表释怀；回应仍由角色决定。"
+  "bond": {
+    "scene": "chat",
+    "before": "聊天照常，状态保持不变",
+    "after": "按相处方式慢慢变化，升档时告诉角色",
+    "input": "今天累了吧？我陪你待一会儿。",
+    "process": "筛选相关对话，再深度分析",
+    "output": "亲近度上升，进入下一档",
+    "example": "……嗯，那就待一会儿吧。",
+    "detail": "只看相处方式，不认口头加分；三档后路线锁定。"
   },
-  "tone_sense": {
-    "scene": "tone",
-    "before": "回复照常，不做后台语气分析",
-    "after": "回复后分析语气，需要时递出提醒",
-    "input": "谢谢你，刚才聊得很开心。",
-    "process": "后台分析并更新心情参考",
-    "output": "邀请记录或调整状态",
-    "example": "可以记下这份开心。",
-    "detail": "聊天无需等待；提醒不直接切换情绪动作。"
+  "notes": {
+    "scene": "chat",
+    "before": "角色照常聊天，手记工具不可用",
+    "after": "角色想记点什么时，可写下手记",
+    "input": "今天被夸了，有点开心。",
+    "process": "角色自主调用手记工具",
+    "output": "保存到时光日记",
+    "example": "手记 · 今天被夸了，偷偷开心了一下。",
+    "detail": "写不写由角色决定；手记可在时光日记中删除。"
   },
   "fragments": {
     "scene": "fragments",
@@ -109,10 +89,10 @@ export const DEMO_STORIES: DemoStoryMap = {
     "scene": "review",
     "before": "已有总结保留，不生成新总结",
     "after": "素材达标后，后台整理相处总结",
-    "input": "互动、语气、心情与片段",
+    "input": "互动记录与对话片段",
     "process": "检查次数或天数，再整理",
     "output": "仅在我的日记展示",
-    "example": "这段时间，互动较多，语气轻松。",
+    "example": "这段时间，互动较多，聊过不少小事。",
     "detail": "非角色亲笔，不是评分；不加入对话或宿主记忆。"
   }
 }
@@ -157,8 +137,7 @@ export const DEMO_UI: DemoUiMap = {
   "sampleNotice": "示例不代表实际回复",
   "unavailable": "暂无演示",
   "notSaved": "未新增书页",
-  "privacyNotice": "隐私模式下不添加活动参考",
-  "backgroundOnly": "后台提醒，不直接切换情绪动作"
+  "privacyNotice": "隐私模式下不添加活动参考"
 }
 
 export function demoStory(t: TFunc, id: string): DemoStory | null {

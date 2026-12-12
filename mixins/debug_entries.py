@@ -34,9 +34,6 @@ from ..core.state import (
     _HOST_LLM_TIMEOUT_FRAGMENT_SEC,
     _JOURNAL_DEFAULT_INTERVAL_DAYS,
     _JOURNAL_MAX_PAGES,
-    _TIMED_ACTIONS,
-    _TONE_COLD_LABELS,
-    _cfg_int,
     _debug_backup_key,
     _diary_key,
     _journal_archive_key,
@@ -104,8 +101,8 @@ class DebugEntriesMixin:
     _DEBUG_ENTRIES: tuple[tuple[str, str, str, JsonObject], ...] = (
         (
             "debug_inject",
-            "调试：立即注入一次身体轻语",
-            "绕过变化门控立即注入，并返回实际注入的全部文本（含活动感知/情绪行），用于验证注入内容。",
+            "调试：立即注入一次活动感知",
+            "绕过变化门控立即注入，并返回实际注入的全部文本，用于验证注入内容。",
             {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
         ),
         (
@@ -119,33 +116,6 @@ class DebugEntriesMixin:
                     **_DEBUG_LANLAN_PROP,
                 },
             },
-        ),
-        (
-            "debug_set_mood",
-            "调试：直接设置情绪动作",
-            "直接设置指定情绪动作，可选把开始时间拨到 N 分钟前，用于快速验证兜底/到期解除。",
-            {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "ebb_tide", "sea_fog", "shallow_reef", "storm_surge", "seek_harbor",
-                            "ripple", "warm_current", "spring_tide",
-                        ],
-                    },
-                    "minutes_ago": {"type": "integer", "description": "把开始时间拨到多少分钟前（默认 0）"},
-                    "duration_minutes": {"type": "integer", "description": "限时动作的时长（分钟），不填用默认值"},
-                    **_DEBUG_LANLAN_PROP,
-                },
-                "required": ["action"],
-            },
-        ),
-        (
-            "debug_expire_mood",
-            "调试：立即让当前限时情绪到期",
-            "把当前限时情绪动作的到期时间拨到过去，下一趟监督循环结束工具记录并同步内部 read 提醒，不发起回复。",
-            {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
         ),
         (
             "debug_force_activity",
@@ -164,7 +134,7 @@ class DebugEntriesMixin:
         (
             "debug_check_tools",
             "调试：立即校验 LLM 工具在位情况",
-            "不等 5 分钟周期，立即 GET /api/tools 校验全部情绪/日记工具是否在位，缺失则当场重注册并返回结果。",
+            "不等 5 分钟周期，立即 GET /api/tools 校验全部日记工具是否在位，缺失则当场重注册并返回结果。",
             {"type": "object", "properties": {}},
         ),
         (
@@ -225,12 +195,6 @@ class DebugEntriesMixin:
             {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
         ),
         (
-            "debug_emotion_sense",
-            "调试：立即分析最近一轮互动的语气",
-            "绕过水位/概率/节流门控，立即对最近一轮回复做语气分析，返回 label/置信度/生效阈值/命中分支等全链路判定细节。",
-            {"type": "object", "properties": dict(_DEBUG_LANLAN_PROP)},
-        ),
-        (
             "debug_review",
             "调试：检查我的日记资格与素材统计",
             "返回当前角色的我的日记素材统计（轮数/语气分布/动作事件/碎片数）与双门槛资格判定；force=true 时立即成文一篇。",
@@ -265,6 +229,24 @@ class DebugEntriesMixin:
                     "seed": {"type": "boolean", "description": "true = 备份现有数据并注入假数据（默认 false）"},
                     "restore": {"type": "boolean", "description": "true = 从备份还原真实数据（默认 false）"},
                     "clear": {"type": "boolean", "description": "true = 清空为空白统计（不自动备份，默认 false）"},
+                    **_DEBUG_LANLAN_PROP,
+                },
+            },
+        ),
+        (
+            "debug_bond",
+            "调试：状态模块",
+            "直接设置亲近度/心意、模拟一次深度分析结果（按真实计分与推送），或跳过分析间隔立即分析一次。",
+            {
+                "type": "object",
+                "properties": {
+                    "closeness": {"type": "number", "description": "直接设置亲近度 0~100（不结算档位，配合模拟结果使用）"},
+                    "heart": {"type": "number", "description": "直接设置心意 -100（纯真）~100（恋慕）"},
+                    "warmth": {"type": "integer", "description": "模拟分析：亲近信号 -2~2"},
+                    "romance": {"type": "string", "description": "模拟分析：love / flirt / neutral / friend / line"},
+                    "boundary": {"type": "string", "description": "模拟分析：respected / pushed / none"},
+                    "moments": {"type": "array", "items": {"type": "string"}, "description": "模拟分析：发生的互动 id"},
+                    "run_now": {"type": "boolean", "description": "true = 跳过间隔与每日上限，立即按真实链路分析一次"},
                     **_DEBUG_LANLAN_PROP,
                 },
             },
@@ -324,7 +306,7 @@ class DebugEntriesMixin:
             "lanlan": name,
             "texts": [str(p.get("text") or "") for p in parts],
             "activity_key": shard.last_activity_context_key,
-            "whisper_key": shard.last_injected_whisper_key,
+            "injected_key": shard.last_injected_whisper_key,
         })
 
     async def _debug_simulate_user_message(self, text: str = "", lanlan: str = "", **_: Any):
@@ -338,66 +320,6 @@ class DebugEntriesMixin:
             "lanlan": name,
             "injected": injected,
             "message_counter": shard.user_message_count_since_inject,
-        })
-
-    async def _debug_set_mood(
-        self,
-        action: str = "",
-        minutes_ago: int = 0,
-        duration_minutes: int = 0,
-        lanlan: str = "",
-        **_: Any,
-    ):
-        name, shard = await self._debug_target_shard(lanlan)
-        action = str(action or "").strip()
-        if action not in (*_TIMED_ACTIONS, "seek_harbor"):
-            return Err(SdkError(f"unknown mood action: {action!r}"))
-        timed = action in _TIMED_ACTIONS
-        await self._apply_mood_action(
-            action=action,
-            minutes=int(duration_minutes) if duration_minutes else None,
-            reason="调试设定",
-            timed=timed,
-            lanlan=name,
-            origin="user",
-        )
-        minutes_ago = max(0, int(minutes_ago or 0))
-        if minutes_ago:
-            shift = minutes_ago * 60.0
-            shard.mood.started_at -= shift
-            if timed and shard.mood.expires_at > 0:
-                shard.mood.expires_at -= shift
-            await self._save_shard_mood(name, shard)
-        remaining = ""
-        if timed and shard.mood.expires_at > 0:
-            seconds = shard.mood.expires_at - time.time()
-            remaining = (
-                f"将在 {max(0, int(seconds))} 秒后记录到期（只同步内部 read 提醒）"
-                if seconds > 0 else "记录已到期，下一趟监督循环结束记录，不发起回复"
-            )
-        elif action == "seek_harbor":
-            limit = _cfg_int(self._mood_cfg, "open_action_timeout_minutes", 20, lo=0, hi=1440)
-            remaining = f"兜底阈值 {limit} 分钟；把 minutes_ago 调到超过阈值即可验证自动解除"
-        return Ok({
-            "action": action,
-            "lanlan": name,
-            "started_at": shard.mood.started_at,
-            "expires_at": shard.mood.expires_at,
-            "note": remaining,
-        })
-
-    async def _debug_expire_mood(self, lanlan: str = "", **_: Any):
-        name, shard = await self._debug_target_shard(lanlan)
-        state = shard.mood
-        if state.action not in _TIMED_ACTIONS or not state.is_active():
-            return Ok({"forced": False, "note": "当前没有生效的限时情绪动作。"})
-        state.expires_at = time.time() - 1
-        await self._save_shard_mood(name, shard)
-        return Ok({
-            "forced": True,
-            "action": state.action,
-            "lanlan": name,
-            "note": "已把到期时间拨到过去；下一趟监督循环结束记录并同步内部 read 提醒，不发起回复。",
         })
 
     async def _debug_journal(self, force: bool = False, lanlan: str = "", **_: Any):
@@ -664,58 +586,6 @@ class DebugEntriesMixin:
             payload["note"] = "模型判定本轮无需记（capture=false）或回复无法解析。"
         return Ok(payload)
 
-    async def _debug_emotion_sense(self, lanlan: str = "", **_: Any):
-        """立即对最近一轮互动做语气分析（peek 不推进水位），返回全链路判定细节。"""
-        name, shard = await self._debug_target_shard(lanlan)
-        turn = await self._poll_recent_turns(shard, lanlan=name, peek=True)
-        if turn is None:
-            return Ok({"analyzed": False, "lanlan": name, "note": "recent.json 里没有可分析的回复。"})
-        user_text, her_text = turn
-        mood_active = self._mood_enabled(shard) and shard.mood.is_active()
-        text = her_text[:500] if mood_active else f"用户：{user_text[:300]}\n她：{her_text[:500]}"
-        result = await self._analyze_turn_tone(text, name)
-        slot = str(self._emotion_sense_cfg.get("slot") or "").strip()
-        payload: JsonObject = {
-            "analyzed": result is not None,
-            "lanlan": name,
-            "mode": "correction" if mood_active else "screen",
-            "mood_action": shard.mood.action if mood_active else "",
-            "enabled": self._emotion_sense_enabled(shard),
-            "check_rate": self._tone_float_cfg("check_rate", 1.0),
-            "effective_threshold": self._effective_tone_threshold(shard),
-            "tone_window": list(shard.tone_window),
-            "her_reply_preview": her_text[:80],
-            "slot": slot,
-        }
-        if slot and slot != "emotion":
-            # 直连路径：回显解析出的 model/脱敏 base_url（只留协议+主机），永不输出 key
-            resolved = self._resolve_tone_slot(await self._aload_core_config(), slot)
-            if resolved is not None:
-                from urllib.parse import urlparse
-
-                host = urlparse(str(resolved["base_url"]))
-                payload["resolved_model"] = resolved["model"]
-                payload["resolved_base_url"] = (
-                    f"{host.scheme}://{host.netloc}/…" if host.netloc else "（已配置）"
-                )
-            else:
-                payload["resolved"] = None
-        if result is not None:
-            label, confidence = result
-            payload["emotion"] = label
-            payload["confidence"] = confidence
-            payload["would_screen_nudge"] = (
-                not mood_active
-                and confidence >= self._effective_tone_threshold(shard)
-                and (label in _TONE_COLD_LABELS or label == "happy")
-            )
-        else:
-            payload["note"] = (
-                "分析失败/降级：检查宿主情感模型配置（或 [emotion_sense].slot 所选槽位的"
-                "端点可达性）、CSRF token 获取；详见插件日志。"
-            )
-        return Ok(payload)
-
     async def _debug_review(self, force: bool = False, lanlan: str = "", **_: Any):
         """返回我的日记素材统计与资格判定；force=true 立即成文（素材不足拒绝）。"""
         name, shard = await self._debug_target_shard(lanlan)
@@ -928,7 +798,7 @@ class DebugEntriesMixin:
             "privacy": str(privacy or "visible").strip() or "visible",
         }
         shard.last_injected_whisper_key = ""  # 让下次注入立即反映覆写
-        line = await self._build_activity_context_line(self._current_phase_state(shard), shard)
+        line = await self._build_activity_context_line(shard)
         return Ok({"override": self._activity_override, "lanlan": name, "preview_line": line})
 
     async def _debug_check_tools(self, **_: Any):
